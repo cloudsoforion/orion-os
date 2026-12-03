@@ -15,10 +15,10 @@ The chunking contract:
 
 | Decision | Behaviour | Why |
 | --- | --- | --- |
-| Frontmatter | Stripped from the body; `tags:` kept as context | YAML keys are noise; tags are signal |
+| Frontmatter | Stripped from the body; `tags:` and top-level `description:` kept as context | YAML keys are noise; tags and a one-line summary are signal |
 | Split points | Markdown headings first, then paragraph breaks | A heading is the author's own topic boundary |
 | Chunk size | Flush once a section exceeds `target_chars` at the last blank line | Paragraph-aligned chunks read as prose, not fragments |
-| Context prefix | `title > H1 > H2 > H3` prepended to every chunk | A chunk about "Root cause" is meaningless without its doc |
+| Context prefix | `title > H1 > H2 > H3 | description | tags` prepended to every chunk | A chunk about "Root cause" is meaningless without its doc |
 | Oversized paragraph | Hard-split at `target_chars` | One 40 KB table must not become one 40 KB chunk |
 | Per-file cap | `max_chunks` (default 40) | One pasted terminal dump can be megabytes and would alone produce thousands of chunks |
 | Empty/whitespace | Dropped | Never embed an empty string |
@@ -41,6 +41,7 @@ from pathlib import Path
 DEFAULT_TARGET_CHARS = 1500
 DEFAULT_MAX_CHUNKS = 40
 MIN_CHUNK_CHARS = 20  # below this a chunk carries no retrievable signal
+MAX_DESCRIPTION_CHARS = 300  # a summary, not a second body
 
 HEADING_RE = re.compile(r"^(#{1,6})\s+(.*?)\s*#*\s*$")
 FENCE_RE = re.compile(r"^\s*(```|~~~)")
@@ -55,21 +56,58 @@ class Chunk:
     text: str         # context prefix + body — the string actually embedded
 
 
-def strip_frontmatter(text: str) -> tuple[str, list[str]]:
-    """Remove a leading YAML frontmatter block, returning (body, tags).
+def _split_frontmatter(text: str) -> tuple[str, str] | None:
+    """Return (frontmatter block, body), or None if there is no leading block.
 
     Only a block that starts on line 1 counts — a `---` further down is a horizontal
     rule, and treating it as frontmatter would silently swallow the top of the note.
+    An unterminated block also returns None: the whole file is body.
     """
     if not text.startswith("---"):
-        return text, []
+        return None
     lines = text.splitlines()
     for i in range(1, len(lines)):
         if lines[i].strip() == "---":
-            block = "\n".join(lines[1:i])
-            tags = re.findall(r"^\s*-\s*([\w/\-.]+)\s*$", block, re.MULTILINE)
-            return "\n".join(lines[i + 1:]), tags
-    return text, []  # unterminated block: treat the whole file as body
+            return "\n".join(lines[1:i]), "\n".join(lines[i + 1:])
+    return None
+
+
+def strip_frontmatter(text: str) -> tuple[str, list[str]]:
+    """Remove a leading YAML frontmatter block, returning (body, tags)."""
+    split = _split_frontmatter(text)
+    if split is None:
+        return text, []
+    block, body = split
+    tags = re.findall(r"^\s*-\s*([\w/\-.]+)\s*$", block, re.MULTILINE)
+    return body, tags
+
+
+def frontmatter_description(text: str) -> str:
+    """Return the top-level `description:` value from frontmatter, or "".
+
+    Handles a plain or quoted one-line value and a `>`/`|` block scalar (folded to
+    one line). An indented `description:` belongs to a nested map and is ignored.
+    """
+    split = _split_frontmatter(text)
+    if split is None:
+        return ""
+    lines = split[0].splitlines()
+    for i, line in enumerate(lines):
+        m = re.match(r"^description:\s*(.*?)\s*$", line)
+        if not m:
+            continue
+        value = m.group(1)
+        if value[:1] in (">", "|"):
+            parts = []
+            for nxt in lines[i + 1:]:
+                if nxt.strip() and not nxt[:1].isspace():
+                    break
+                parts.append(nxt.strip())
+            value = " ".join(p for p in parts if p)
+        elif len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+            value = value[1:-1]
+        return value[:MAX_DESCRIPTION_CHARS]
+    return ""
 
 
 def _heading_trail(stack: list[str]) -> str:
@@ -121,6 +159,7 @@ def chunk_markdown(
 ) -> list[Chunk]:
     """Split `text` into heading-aware chunks. Pure: same input, same output."""
     body, tags = strip_frontmatter(text)
+    description = frontmatter_description(text)
 
     stack: list[str] = [""] * 6
     sections: list[tuple[str, list[str]]] = []
@@ -157,7 +196,7 @@ def chunk_markdown(
             if ordinal >= max_chunks:
                 return chunks
             context = " > ".join(p for p in (title, heading) if p)
-            prefix = " | ".join(p for p in (context, tag_ctx) if p)
+            prefix = " | ".join(p for p in (context, description, tag_ctx) if p)
             chunks.append(Chunk(
                 ordinal=ordinal,
                 heading=heading,
@@ -188,6 +227,8 @@ def main() -> None:
     print(f"{args.file}: {len(chunks)} chunks ({len(text)} chars)\n")
     for c in chunks:
         print(f"--- [{c.ordinal}] {c.heading or '(no heading)'} — {len(c.body)} chars")
+        if c.text != c.body:
+            print("context: " + c.text[:-len(c.body)].strip())
         print(c.body[:200].replace("\n", " ") + ("…" if len(c.body) > 200 else ""))
         print()
 

@@ -1,9 +1,10 @@
 ---
 created: "20260707"
-updated: "20260707"
+updated: "20261202"
 tags:
   - created/20260707
   - updated/20260707
+  - updated/20261202
   - type/changelog
   - domain/tooling
   - domain/knowledge-management
@@ -12,6 +13,71 @@ status: active
 ---
 
 # Changelog
+
+## [0.6.0] — 2026-12-02
+
+Reconciles this template with the vault it was extracted from (orion-os#5). Both had been
+developed since 0.4.0, and both had a `0.5.0` meaning different changes. This release
+ports the source vault's changes onto the template's 0.5.0, so from here both sides share
+one history. The source vault's own `0.4.1`, `0.5.0` and `0.6.0` are folded in below.
+
+### Added
+- **Incremental embedding, the default.** `embed_chunks.py` re-embeds only files with no
+  chunks or whose index `mtime` is newer than their chunks' `embedded_at`, drops chunks for
+  paths that left the index, and keeps every other vector. It falls back to a full rebuild
+  when the store can't be trusted (no chunks or matrix, a different model, a matrix/table
+  mismatch). `--full` rebuilds; `--incremental` is accepted and ignored for old callers;
+  `--limit` implies `--full`.
+- **Near-atomic writes.** The matrix goes to a `.tmp` file and is renamed after the `chunks`
+  table commits, so an interrupted run leaves the old store intact. A file whose chunks fail
+  to embed keeps its old chunks (incremental) or gets none (full), and is retried next run,
+  instead of being left half-replaced. A run in which no chunk embeds (backend down, bad
+  token) changes nothing and exits 1, rather than writing an empty store.
+- **`embedded_at` is the time the file was read**, not the time its chunks embedded, so a
+  note saved mid-run still reads as newer than its chunks and is picked up next run.
+- **A `chunk_skips` table** records files that were read but chunked to nothing (empty or
+  unreadable), so they aren't re-read on every run and "Nothing to do" can happen.
+- **A stale-index warning.** `search.py` prints a one-line warning to stderr when notes have
+  changed since they were embedded (`common.chunk_staleness()` / `format_staleness()`). It
+  is judged per note against its own chunks, the same query the incremental run uses, so a
+  run that rewrote the matrix without embedding can't hide it. It names `--db` when the
+  index isn't the default.
+- **An OpenAI-compatible embedding backend**, selected with `SECOND_BRAIN_EMBED_API=openai`
+  (`SECOND_BRAIN_EMBED_URL`, and `SECOND_BRAIN_EMBED_TOKEN` or `_TOKEN_CMD`, cached 30 min).
+  Ollama stays the default. A token command that fails or prints nothing is an error, and
+  the failure is remembered for 60 s so a batch run doesn't re-run it once per chunk.
+- **`subset_index.py`**: copies part of the `files` table, by path prefix, into a separate
+  index DB, for project-scoped RAG with its own embedding model. Prefixes match literally
+  and case-sensitively (not `LIKE`), and `--out` naming the source index is refused.
+- **`ask.py`**: retrieves chunks, then streams an answer from an OpenAI-compatible chat
+  endpoint, citing paths. There is no default endpoint or model: set
+  `SECOND_BRAIN_CHAT_URL` / `_MODEL` or pass `--endpoint` / `--model`; it exits before
+  retrieving if either is missing. With no token configured it sends no auth header.
+  Endpoint errors, HTTP or in-stream, end the run with a one-line message, not a traceback
+  or an empty answer.
+- **`benchmark.py` recall@3.** A probe may carry `expect` (file stems that count as a right
+  answer) and a `group`; the run then reports per group how many have a right answer in the
+  top 3 at or above `MIN_SCORE`, the hook's floor. `probes.example.json` shows the shape.
+- **A wrong-root check that works for incremental runs.** `root_holds_index()` checks a
+  sample of indexed paths against the root before any run. The 0.5.0 check ("none of the
+  read files existed") misfired on an incremental run whose only changed rows were for
+  deleted files, which every run retries.
+- Tests: `test_incremental.py`, `test_staleness.py`, `test_openai_backend.py`, `test_ask.py`,
+  plus new cases in `test_embed_chunks.py`, `test_chunker.py` and `test_benchmark.py`.
+  Suite 124 → 201.
+
+### Changed
+- **The chunker keeps frontmatter `description:` as context.** `frontmatter_description()`
+  reads the top-level key (plain, quoted, or a `>`/`|` block scalar folded to one line,
+  capped at 300 chars), and each chunk's prefix becomes `title > heading | description |
+  tags`. Before, only `tags:` survived, so a note's own one-line summary never reached the
+  embedding. Existing chunks pick this up on `--full`.
+- **The embedding width comes from the model**, read from the first vector, instead of a
+  hard-coded 768.
+
+### Not carried over
+- The source vault's `embed_chunks.py --vault-root` (its 0.6.0). It did what this
+  template's 0.5.0 `--vault` does; `--vault` and `SECOND_BRAIN_VAULT` stay.
 
 ## [0.5.0] — 2026-11-15
 

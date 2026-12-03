@@ -1,9 +1,10 @@
 ---
 created: "20260615"
-updated: "20260707"
+updated: "20261202"
 tags:
   - created/20260615
   - updated/20260707
+  - updated/20261202
   - type/readme
   - domain/tooling
   - domain/knowledge-management
@@ -161,14 +162,16 @@ when vault context is relevant, rather than injecting it on every prompt.
 | File | Purpose |
 |---|---|
 | `chunker.py` | **Pure** heading-aware markdown chunking — text in, chunks out. No I/O; fully unit-tested. |
-| `embed_chunks.py` | **Builds the body-text index**: chunks every file, embeds each chunk, writes the `chunks` table + `vault-vectors.npy`. `--dry-run` writes nothing. |
+| `embed_chunks.py` | **Builds the body-text index**: chunks every file, embeds each chunk, writes the `chunks` table + `vault-vectors.npy`. Incremental by default; `--full` rebuilds; `--dry-run` writes nothing. |
 | `embed.py` | *Legacy* title-only store (`path \| title \| headings \| tags`). Kept for rollback; superseded by `embed_chunks.py`. |
 | `search.py` | CLI semantic search — returns wikilinks **plus the matching passage** |
 | `common.py` | Shared primitives: Ollama endpoint, model, DB location, similarity, scoring, formatting. Not an entry point. |
+| `subset_index.py` | Copies part of vault-indexer's `files` table (by path prefix) into a separate index DB, so a project gets its own chunk store and embedding model. |
+| `ask.py` | RAG answers: retrieves chunks from an index, then streams an answer from an OpenAI-compatible chat endpoint you configure, citing paths. |
 | `register.py` | Writes the hook + MCP registrations with resolved absolute paths. Dry-run by default. |
 | `hook.py` | Mode 1: automatic context injection via `UserPromptSubmit` hook |
 | `mcp_server.py` | Mode 2: on-demand vault search via MCP |
-| `benchmark.py` | Measures retrieval quality against probe queries; `--save` / `--compare` for before-and-after |
+| `benchmark.py` | Measures retrieval quality against probe queries (separation, and recall@3 for probes that name an expected note); `--save` / `--compare` for before-and-after |
 | `probes.example.json` | Probe template — copy to `probes.json` and write signal queries for your vault |
 | `tests/` | `pytest` suite (`python3 -m pytest tests/`) |
 | `README.md` | This file |
@@ -189,6 +192,11 @@ different embedding model needs no code edit:
 | `SECOND_BRAIN_EMBED_MODEL` | `nomic-embed-text` |
 | `SECOND_BRAIN_DB` | `../vault-indexer/vault-index.db` |
 | `SECOND_BRAIN_VAULT` | the nearest `vault.json` above `embed_chunks.py` (only `embed_chunks.py` reads this; `--vault` overrides it) |
+| `SECOND_BRAIN_EMBED_API` | `ollama`; set `openai` for an OpenAI-compatible `/v1/embeddings` endpoint |
+| `SECOND_BRAIN_EMBED_URL` | `http://localhost:11434/v1/embeddings` (used only when `EMBED_API=openai`) |
+| `SECOND_BRAIN_EMBED_TOKEN` / `_TOKEN_CMD` | none; a bearer token, or a command that prints one (cached 30 min; a failure or empty output is an error, retried after 60 s) |
+| `SECOND_BRAIN_CHAT_URL` / `_MODEL` | none, and required by `ask.py` (or `--endpoint` / `--model`) |
+| `SECOND_BRAIN_CHAT_TOKEN` / `_TOKEN_CMD` | none; with neither, `ask.py` sends no `Authorization` header |
 
 ⚠️ Changing `SECOND_BRAIN_EMBED_MODEL` invalidates every stored vector — different models
 produce different vector spaces, and mixed vectors still compare, just meaninglessly. Run
@@ -237,8 +245,10 @@ for a mid-sized vault; the matrix is ~3 KB per chunk.
 ### Rebuilding the body-text index
 
 ```bash
-python3 embed_chunks.py --dry-run    # chunk counts per pillar; embeds nothing, writes nothing
-python3 embed_chunks.py              # full rebuild
+python3 embed_chunks.py              # catch up: only files changed since they were embedded
+python3 embed_chunks.py --dry-run    # what a catch-up would embed; writes nothing
+python3 embed_chunks.py --full       # full rebuild
+python3 embed_chunks.py --full --dry-run   # chunk counts per pillar
 python3 embed_chunks.py --stats      # chunks stored, files covered, matrix shape
 ```
 
@@ -252,11 +262,22 @@ python3 ../vault-indexer/vault_indexer.py index --vault ~/other-vault --db ~/oth
 python3 embed_chunks.py --db ~/other-vault/.index/vault-index.db --vault ~/other-vault --dry-run
 ```
 
-⚠️ **The index is only as fresh as its last build, and there is no incremental mode yet.**
-`vault_indexer.py index` populates `files`; `embed_chunks.py` chunks them. Neither runs
-automatically, so a note written today is invisible until both have run again — and the
-notes you most want to find are usually the ones you just wrote. Wire both into a cron job
-or a shell alias.
+**Incremental by default.** A run re-embeds a file when it has no chunks or its index
+`mtime` is newer than its chunks' `embedded_at`, drops chunks whose path left the index,
+and keeps every other vector. It falls back to a full rebuild when it can't trust the
+store: no chunks or matrix yet, a different `EMBED_MODEL`, or a matrix/table mismatch.
+Changing `--target` or `--max-chunks` only affects re-embedded files, so run `--full`
+after changing either. The matrix is written to a temp file and renamed, so an
+interrupted run leaves the old store intact. `embedded_at` is when the file was read, so a
+note saved during a run is re-embedded next time. A file with any chunk that failed to
+embed is retried next run; a run in which nothing embeds changes nothing and exits 1.
+Files that chunk to nothing are recorded in `chunk_skips` and re-read only once they change.
+
+⚠️ **The index is only as fresh as its last build.** `vault_indexer.py index` populates
+`files`; `embed_chunks.py` chunks them. Neither runs automatically, so a note written today
+is invisible until both have run again. Wire both into a cron job or a shell alias; with
+incremental runs the catch-up is seconds, not minutes. `search.py` prints a warning to
+stderr when notes have changed since the vectors were built.
 
 ### Why chunked
 
@@ -293,6 +314,34 @@ python embed.py --stats       # Files indexed / Usable (join files) / Orphaned
 
 ---
 
+## Project-scoped RAG and answers
+
+A project can get its own index, with its own embedding model, without touching the main
+one. `ask.py` then answers questions from it with a chat model you choose.
+
+```bash
+python3 subset_index.py --prefix 02-Projects/My-Project/ --out indexes/my-project/vault-index.db
+python3 embed_chunks.py --db indexes/my-project/vault-index.db --vault /path/to/vault
+python3 ask.py --db indexes/my-project/vault-index.db "What did we decide about X?"
+```
+
+- **Chat endpoint:** any OpenAI-compatible `/v1/chat/completions` (vLLM, a gateway, or
+  Ollama's `/v1`). There is no default: set `SECOND_BRAIN_CHAT_URL` and
+  `SECOND_BRAIN_CHAT_MODEL`, or pass `--endpoint` / `--model`. `ask.py` exits before
+  retrieving anything if either is missing.
+- **It always streams, and thinking is off unless `--think`.** Gateways and load balancers
+  often cut a request that sends nothing for 60s, and a reasoning pass can be that quiet.
+- **What leaves the machine:** the question and the top-k chunk texts go to the chat
+  endpoint. With a remote embedding backend, chunk texts also go to it at build time. The
+  index files stay local.
+- **Same embedding settings for build and query:** the `SECOND_BRAIN_EMBED_*` variables
+  must match between `embed_chunks.py` and `ask.py`, because the question has to be
+  embedded by the model that built the index.
+- `--min-score` defaults to 0.3. Score scales differ by model, so recalibrate when you
+  switch.
+
+---
+
 ## Measuring retrieval quality
 
 Tuning retrieval by feel does not work — scores live in a narrow band, and a change that
@@ -318,6 +367,12 @@ nonsense — because ops notes share a structural vocabulary. Only the gap betwe
 question and gibberish tells you whether the index understands meaning. At or below zero,
 it does not.
 
+**Recall@3, optional.** A probe can also carry `expect` (the note names, matched on file
+stem, that count as a right answer) and a `group`. The run then reports, per group, how
+many such probes have a right answer in the top 3 at or above `MIN_SCORE`, the hook's
+floor. A right answer below the floor is one the hook would never inject, so it counts as
+a miss.
+
 Keep the noise probes as shipped; they are vault-independent. Write your own signal probes,
 and include at least one whose answer lives in a note **body** rather than any title — that
 is the case a title-only index cannot reach, and the clearest thing chunking buys.
@@ -338,7 +393,12 @@ first time that test was written it found two bugs a populated vault could not s
 python3 -m pytest tests/
 ```
 
-56 tests. `test_common.py` pins the shared primitives (similarity edge cases, scoring,
+201 tests. `test_incremental.py` pins incremental embedding and the near-atomic write;
+`test_embed_chunks.py` pins vault-root resolution and the wrong-root check;
+`test_openai_backend.py` covers the OpenAI-compatible backend and `subset_index.py`;
+`test_ask.py` pins that `ask.py` has no default endpoint; `test_staleness.py` covers the
+stale-index warning; `test_chunker.py` and `test_benchmark.py` cover chunking (including
+the frontmatter `description`) and recall@3. `test_common.py` pins the shared primitives (similarity edge cases, scoring,
 wikilink formatting, the `SECOND_BRAIN_DB` override); `test_register.py` pins the additive
 merge policy for the two config files; `test_hook.py` pins that malformed hook input
 degrades to "no prompt" instead of raising; `test_stats.py` covers usable-coverage
