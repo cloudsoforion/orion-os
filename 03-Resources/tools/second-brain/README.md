@@ -194,7 +194,7 @@ different embedding model needs no code edit:
 | `SECOND_BRAIN_VAULT` | the nearest `vault.json` above `embed_chunks.py` (only `embed_chunks.py` reads this; `--vault` overrides it) |
 | `SECOND_BRAIN_EMBED_API` | `ollama`; set `openai` for an OpenAI-compatible `/v1/embeddings` endpoint |
 | `SECOND_BRAIN_EMBED_URL` | `http://localhost:11434/v1/embeddings` (used only when `EMBED_API=openai`) |
-| `SECOND_BRAIN_EMBED_TOKEN` / `_TOKEN_CMD` | none; a bearer token, or a command that prints one (cached 30 min) |
+| `SECOND_BRAIN_EMBED_TOKEN` / `_TOKEN_CMD` | none; a bearer token, or a command that prints one (cached 30 min; a failure or empty output is an error, retried after 60 s) |
 | `SECOND_BRAIN_CHAT_URL` / `_MODEL` | none, and required by `ask.py` (or `--endpoint` / `--model`) |
 | `SECOND_BRAIN_CHAT_TOKEN` / `_TOKEN_CMD` | none; with neither, `ask.py` sends no `Authorization` header |
 
@@ -268,7 +268,10 @@ and keeps every other vector. It falls back to a full rebuild when it can't trus
 store: no chunks or matrix yet, a different `EMBED_MODEL`, or a matrix/table mismatch.
 Changing `--target` or `--max-chunks` only affects re-embedded files, so run `--full`
 after changing either. The matrix is written to a temp file and renamed, so an
-interrupted run leaves the old store intact.
+interrupted run leaves the old store intact. `embedded_at` is when the file was read, so a
+note saved during a run is re-embedded next time. A file with any chunk that failed to
+embed is retried next run; a run in which nothing embeds changes nothing and exits 1.
+Files that chunk to nothing are recorded in `chunk_skips` and re-read only once they change.
 
 ⚠️ **The index is only as fresh as its last build.** `vault_indexer.py index` populates
 `files`; `embed_chunks.py` chunks them. Neither runs automatically, so a note written today

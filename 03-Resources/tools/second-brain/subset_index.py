@@ -27,7 +27,16 @@ from common import default_db_path  # noqa: E402
 
 
 def copy_subset(source: Path, out: Path, prefixes: list[str]) -> int:
-    """Replace `out`'s `files` table with `source`'s rows under `prefixes`. Returns the count."""
+    """Replace `out`'s `files` table with `source`'s rows under `prefixes`. Returns the count.
+
+    Prefixes match literally and case-sensitively. `LIKE` would not: `_` and `%` are
+    wildcards there and ASCII case is ignored, so `My_Project/` would also take
+    `MyXProject/` and send its notes to whatever endpoint the subset is used with.
+    """
+    if Path(out).resolve() == Path(source).resolve() or (
+            out.exists() and out.samefile(source)):
+        # The DELETE below would empty the source before the copy reads it.
+        raise SystemExit(f"--out is the source index ({source}); pick another path.")
     out.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(out)
     try:
@@ -37,10 +46,10 @@ def copy_subset(source: Path, out: Path, prefixes: list[str]) -> int:
             raise SystemExit(f"No `files` table in {source}; run vault_indexer.py index first.")
         conn.execute(schema[0].replace("CREATE TABLE files", "CREATE TABLE IF NOT EXISTS files"))
         conn.execute("ATTACH DATABASE ? AS src", (str(source),))
-        where = " OR ".join("path LIKE ?" for _ in prefixes)
+        where = " OR ".join("substr(path, 1, ?) = ?" for _ in prefixes)
         conn.execute("DELETE FROM files")
         conn.execute(f"INSERT INTO files SELECT * FROM src.files WHERE {where}",
-                     [p + "%" for p in prefixes])
+                     [v for p in prefixes for v in (len(p), p)])
         conn.commit()
         return conn.execute("SELECT COUNT(*) FROM files").fetchone()[0]
     finally:

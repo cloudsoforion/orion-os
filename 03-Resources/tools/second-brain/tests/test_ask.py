@@ -83,3 +83,28 @@ class TestStreamChat:
         assert out == ["hi"]
         assert sent["url"] == "http://local/v1/chat/completions"
         assert "Authorization" not in sent["headers"]
+
+    def test_http_error_is_a_runtime_error_with_the_body(self, monkeypatch, no_chat_env):
+        import urllib.error
+
+        def fake_urlopen(req, timeout):
+            raise urllib.error.HTTPError(req.full_url, 404, "nf", {},
+                                         io.BytesIO(b'{"error":"no such model"}'))
+
+        monkeypatch.setattr(ask.urllib.request, "urlopen", fake_urlopen)
+        try:
+            list(ask.stream_chat("http://local/v1/chat/completions", {"model": "m"}, None))
+        except RuntimeError as exc:
+            assert "HTTP 404" in str(exc) and "no such model" in str(exc)
+        else:
+            raise AssertionError("expected RuntimeError")
+
+    def test_error_event_in_the_stream_raises(self, monkeypatch, no_chat_env):
+        monkeypatch.setattr(ask.urllib.request, "urlopen", lambda req, timeout: io.BytesIO(
+            b'data: {"error":{"message":"unauthorized"}}\n'))
+        try:
+            list(ask.stream_chat("http://local/v1/chat/completions", {"model": "m"}, None))
+        except RuntimeError as exc:
+            assert "unauthorized" in str(exc)
+        else:
+            raise AssertionError("expected RuntimeError")

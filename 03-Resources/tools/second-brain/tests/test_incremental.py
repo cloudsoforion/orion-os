@@ -54,6 +54,13 @@ class TestSelectChanged:
         conn = _conn({"moved/a.md": 50}, [("a.md", 100)])
         assert select_changed(conn) == (["moved/a.md"], ["a.md"])
 
+    def test_file_recorded_as_skipped_is_not_selected_until_it_changes(self):
+        conn = _conn({"empty.md": 50, "a.md": 50}, [("a.md", 100)])
+        conn.execute("INSERT INTO chunk_skips VALUES ('empty.md', 100)")
+        assert select_changed(conn)[0] == []
+        conn.execute("UPDATE files SET mtime = 150 WHERE path = 'empty.md'")
+        assert select_changed(conn)[0] == ["empty.md"]
+
     def test_any_chunk_older_than_the_file_selects_it(self):
         conn = _conn({"a.md": 150}, [("a.md", 100), ("a.md", 200)])
         assert select_changed(conn)[0] == ["a.md"]
@@ -239,3 +246,73 @@ def test_wrong_root_stops_before_embedding(vault, tmp_path):
     with pytest.raises(SystemExit) as exc:
         run(root=elsewhere)
     assert exc.value.code == 1
+
+
+def test_embedded_at_is_when_the_file_was_read_not_when_it_embedded(monkeypatch):
+    """A save landing between the read and the embed must still read as newer than
+    the chunks, or the edit is never embedded."""
+    monkeypatch.setattr(embed_chunks, "embed", lambda text, timeout=30: _vec(0))
+    records = [("a.md", 0, "", "b", "t"), ("b.md", 0, "", "b", "t")]
+    _, done, _ = embed_chunks.embed_records(records, {"a.md": 1000.0})
+    assert done[0] == (0, 1000.0)                 # the read time, not now
+    assert done[1][1] > 1000.0                    # no read time recorded: now
+
+
+def test_plan_chunks_records_a_read_time_for_every_path_tried(tmp_path):
+    (tmp_path / "a.md").write_text("# A\nalpha text that is long enough to chunk")
+    conn = _conn({"a.md": 1, "missing.md": 1})
+    read_at = {}
+    embed_chunks.plan_chunks(conn, tmp_path, 1500, 40, read_at=read_at)
+    assert set(read_at) == {"a.md", "missing.md"}
+
+
+def test_full_rebuild_drops_a_partly_failed_file_so_the_next_run_retries_it(vault, monkeypatch):
+    write, _, run = vault
+    write("a.md", "# A\nalpha text that is long enough to chunk", 1.0)
+    write("b.md", "# B\nbeta text that is long enough to chunk", 1.0)
+    good = embed_chunks.embed
+
+    def flaky(text, timeout=30):
+        if "beta" in text:
+            raise RuntimeError("timeout")
+        return good(text)
+
+    monkeypatch.setattr(embed_chunks, "embed", flaky)
+    _, paths, rows = run("--full")
+    assert paths == ["a.md"] and rows == 1      # no half-stored b.md
+    monkeypatch.setattr(embed_chunks, "embed", good)
+    calls, paths, _ = run()
+    assert paths == ["a.md", "b.md"] and calls == 1
+
+
+def test_a_run_that_embeds_nothing_leaves_the_store_alone(vault, monkeypatch, tmp_path):
+    write, _, run = vault
+    write("a.md", "# A\nalpha text that is long enough to chunk", 1.0)
+    run()
+    vec = tmp_path / "03-Resources/tools/vault-indexer" / CHUNK_VECTORS_NAME
+    before = vec.read_bytes()
+
+    def down(text, timeout=30):
+        raise RuntimeError("Ollama unreachable")
+
+    monkeypatch.setattr(embed_chunks, "embed", down)
+    with pytest.raises(SystemExit) as exc:
+        run("--full")
+    assert exc.value.code == 1
+    assert vec.read_bytes() == before
+    conn = sqlite3.connect(tmp_path / "03-Resources/tools/vault-indexer/vault-index.db")
+    assert conn.execute("SELECT COUNT(*) FROM chunks").fetchone()[0] == 1
+    conn.close()
+
+
+def test_empty_file_is_read_once_then_left_alone(vault, tmp_path):
+    write, _, run = vault
+    write("a.md", "# A\nalpha text that is long enough to chunk", 1.0)
+    write("empty.md", "", 1.0)
+    run()
+    conn = sqlite3.connect(tmp_path / "03-Resources/tools/vault-indexer/vault-index.db")
+    assert select_changed(conn) == ([], [])
+    conn.close()
+    write("empty.md", "# Now\nit has text that is long enough to chunk", 9e12)
+    calls, paths, _ = run()
+    assert paths == ["a.md", "empty.md"] and calls == 1

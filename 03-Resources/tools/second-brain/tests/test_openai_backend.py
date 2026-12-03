@@ -49,6 +49,36 @@ class TestBearerToken:
         assert common.bearer_token("X") == "cached"
 
 
+    def test_failing_command_raises_and_is_not_rerun_per_call(self, monkeypatch, tmp_path):
+        counter = tmp_path / "n"
+        cmd = f"echo x >> {counter}; exit 3"
+        monkeypatch.delenv("X_TOKEN", raising=False)
+        monkeypatch.setenv("X_TOKEN_CMD", cmd)
+        common._token_cache.clear()
+        common._token_failures.clear()
+        for _ in range(3):
+            try:
+                common.bearer_token("X")
+            except RuntimeError as exc:
+                assert "exited 3" in str(exc)
+            else:
+                raise AssertionError("expected RuntimeError")
+        assert counter.read_text().count("x") == 1
+
+    def test_empty_token_is_an_error_not_a_blank_header(self, monkeypatch):
+        monkeypatch.delenv("X_TOKEN", raising=False)
+        monkeypatch.setenv("X_TOKEN_CMD", "true")
+        common._token_cache.clear()
+        common._token_failures.clear()
+        try:
+            common.bearer_token("X")
+        except RuntimeError as exc:
+            assert "printed nothing" in str(exc)
+        else:
+            raise AssertionError("expected RuntimeError")
+        assert "true" not in common._token_cache
+
+
 class TestDimensionFromModel:
     def test_matrix_takes_the_models_dimension(self, monkeypatch):
         monkeypatch.setattr(embed_chunks, "embed", lambda text: [1.0] * 1024)
@@ -97,3 +127,30 @@ class TestAskMessages:
         assert "[1] a.md — H\nalpha" in user
         assert "[2] b.md\nbeta" in user
         assert user.endswith("Question: Q?")
+
+    def _src(self, tmp_path, paths):
+        src = tmp_path / "src.db"
+        conn = sqlite3.connect(src)
+        conn.execute("CREATE TABLE files (path TEXT PRIMARY KEY, mtime REAL)")
+        conn.executemany("INSERT INTO files VALUES (?, 1)", [(p,) for p in paths])
+        conn.commit()
+        conn.close()
+        return src
+
+    def test_prefix_is_literal_and_case_sensitive(self, tmp_path):
+        src = self._src(tmp_path, ["02-Projects/My_Project/a.md", "02-Projects/MyXProject/b.md",
+                                   "02-Projects/my_project/c.md", "100%/d.md", "100x/e.md"])
+        out = tmp_path / "sub.db"
+        assert copy_subset(src, out, ["02-Projects/My_Project/", "100%/"]) == 2
+        paths = {r[0] for r in sqlite3.connect(out).execute("SELECT path FROM files")}
+        assert paths == {"02-Projects/My_Project/a.md", "100%/d.md"}
+
+    def test_out_that_is_the_source_is_refused_and_source_survives(self, tmp_path):
+        src = self._src(tmp_path, ["a.md"])
+        try:
+            copy_subset(src, tmp_path / "." / "src.db", ["a"])
+        except SystemExit as exc:
+            assert "source index" in str(exc)
+        else:
+            raise AssertionError("expected SystemExit")
+        assert sqlite3.connect(src).execute("SELECT COUNT(*) FROM files").fetchone()[0] == 1

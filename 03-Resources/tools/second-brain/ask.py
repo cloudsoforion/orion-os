@@ -29,6 +29,7 @@ import argparse
 import json
 import os
 import sys
+import urllib.error
 import urllib.request
 from pathlib import Path
 
@@ -80,7 +81,14 @@ def stream_chat(url: str, body: dict, token: "str | None", timeout: int = 300):
         headers["Authorization"] = f"Bearer {token}"
     req = urllib.request.Request(url, data=json.dumps({**body, "stream": True}).encode(),
                                  headers=headers)
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
+    try:
+        resp = urllib.request.urlopen(req, timeout=timeout)
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode(errors="replace")[:300]
+        raise RuntimeError(f"{url} returned HTTP {exc.code}: {detail}") from exc
+    except urllib.error.URLError as exc:
+        raise RuntimeError(f"{url} unreachable: {exc}") from exc
+    with resp:
         for raw in resp:
             line = raw.decode(errors="replace").strip()
             if not line.startswith("data:"):
@@ -88,30 +96,21 @@ def stream_chat(url: str, body: dict, token: "str | None", timeout: int = 300):
             data = line[5:].strip()
             if data == "[DONE]":
                 return
-            choices = json.loads(data).get("choices") or [{}]
+            event = json.loads(data)
+            if event.get("error"):
+                # Gateways report a bad model or auth mid-stream this way; skipping it
+                # would print an empty answer and a Sources list that looks real.
+                err = event["error"]
+                msg = err.get("message", err) if isinstance(err, dict) else err
+                raise RuntimeError(f"{url} error: {msg}")
+            choices = event.get("choices") or [{}]
             piece = (choices[0].get("delta") or {}).get("content")
             if piece:
                 yield piece
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser(description="Answer a question from the vault index")
-    parser.add_argument("question")
-    parser.add_argument("--db", type=Path, default=None,
-                        help="Index to search (default: ../vault-indexer/vault-index.db)")
-    parser.add_argument("--endpoint", help="Chat completions URL (default: $SECOND_BRAIN_CHAT_URL)")
-    parser.add_argument("--model", help="Chat model (default: $SECOND_BRAIN_CHAT_MODEL)")
-    parser.add_argument("--top-k", type=int, default=6)
-    parser.add_argument("--min-score", type=float, default=0.3,
-                        help="Similarity floor; models score on different scales (default 0.3)")
-    parser.add_argument("--max-tokens", type=int, default=1500)
-    parser.add_argument("--think", action="store_true",
-                        help="Let the model reason first (slower; Qwen-style chat_template_kwargs)")
-    parser.add_argument("--show-context", action="store_true",
-                        help="Print the retrieved excerpts before the answer")
-    args = parser.parse_args()
-    url, model = chat_config(args.endpoint, args.model)
-
+def answer(args, url: str, model: str) -> None:
+    """Retrieve, then stream the answer and the sources it drew on."""
     db = (args.db or default_db_path()).resolve()
     hits = retrieve_chunks(db, args.question, top_k=args.top_k, min_score=args.min_score,
                            per_file=2)
@@ -133,6 +132,32 @@ def main() -> None:
     print("\nSources:")
     for h in hits:
         print(f"  {h['score']:.2f}  {h['path']}")
+
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Answer a question from the vault index")
+    parser.add_argument("question")
+    parser.add_argument("--db", type=Path, default=None,
+                        help="Index to search (default: ../vault-indexer/vault-index.db)")
+    parser.add_argument("--endpoint", help="Chat completions URL (default: $SECOND_BRAIN_CHAT_URL)")
+    parser.add_argument("--model", help="Chat model (default: $SECOND_BRAIN_CHAT_MODEL)")
+    parser.add_argument("--top-k", type=int, default=6)
+    parser.add_argument("--min-score", type=float, default=0.3,
+                        help="Similarity floor; models score on different scales (default 0.3)")
+    parser.add_argument("--max-tokens", type=int, default=1500)
+    parser.add_argument("--think", action="store_true",
+                        help="Let the model reason first (slower; Qwen-style chat_template_kwargs)")
+    parser.add_argument("--show-context", action="store_true",
+                        help="Print the retrieved excerpts before the answer")
+    args = parser.parse_args()
+    url, model = chat_config(args.endpoint, args.model)
+
+    try:
+        answer(args, url, model)
+    except RuntimeError as exc:
+        print(file=sys.stderr)
+        sys.exit(f"ask.py: {exc}")
 
 
 if __name__ == "__main__":

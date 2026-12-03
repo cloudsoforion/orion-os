@@ -44,7 +44,11 @@ EMBED_URL = os.environ.get("SECOND_BRAIN_EMBED_URL", "http://localhost:11434/v1/
 
 # Identity tokens expire after an hour; re-run the token command well inside that.
 TOKEN_TTL_SECONDS = 30 * 60
+# A failing token command is remembered this long, so a batch run fails each chunk
+# fast instead of re-running the command (e.g. `gcloud`) once per chunk.
+TOKEN_RETRY_SECONDS = 60
 _token_cache: dict = {}
+_token_failures: dict = {}
 
 # Retrieval defaults. MIN_SCORE is the confidence floor below which a match is
 # noise rather than context — shared so the hook and the MCP tool can't drift.
@@ -73,8 +77,18 @@ def bearer_token(env_prefix: str = "SECOND_BRAIN_EMBED") -> "str | None":
     cached = _token_cache.get(cmd)
     if cached and time.time() - cached[1] < TOKEN_TTL_SECONDS:
         return cached[0]
-    token = subprocess.run(cmd, shell=True, check=True, capture_output=True,
-                           text=True).stdout.strip()
+    failed = _token_failures.get(cmd)
+    if failed and time.time() - failed[1] < TOKEN_RETRY_SECONDS:
+        raise RuntimeError(failed[0])
+    proc = subprocess.run(cmd, shell=True, capture_output=True, text=True)
+    token = proc.stdout.strip()
+    if proc.returncode or not token:
+        why = (f"exited {proc.returncode}: {proc.stderr.strip()[:300]}" if proc.returncode
+               else "printed nothing")
+        msg = f"{env_prefix}_TOKEN_CMD {why}"
+        _token_failures[cmd] = (msg, time.time())
+        raise RuntimeError(msg)
+    _token_failures.pop(cmd, None)
     _token_cache[cmd] = (token, time.time())
     return token
 
@@ -235,13 +249,40 @@ def format_index_stats(stats: dict) -> str:
 CHUNK_VECTORS_NAME = "vault-vectors.npy"
 
 
+def _has_table(conn: sqlite3.Connection, name: str) -> bool:
+    return conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+                        (name,)).fetchone() is not None
+
+
+def changed_files_sql(conn: sqlite3.Connection) -> str:
+    """SELECT of every indexed path whose chunks are missing or older than the file.
+
+    Per file, not per matrix: a file is current when its oldest chunk's `embedded_at`
+    (the time it was read for embedding) is no older than its index mtime. A file that
+    chunked to nothing is current when its `chunk_skips.read_at` is. Shared by
+    `embed_chunks.select_changed` and `chunk_staleness`, so the warning and the
+    catch-up run can't disagree. `chunk_skips` is optional, for stores built before it.
+    """
+    skips = _has_table(conn, "chunk_skips")
+    return f"""
+        SELECT f.path FROM files f
+        LEFT JOIN (SELECT path, MIN(embedded_at) AS at FROM chunks GROUP BY path) c
+          ON c.path = f.path
+        {"LEFT JOIN chunk_skips s ON s.path = f.path" if skips else ""}
+        WHERE f.mtime > c.at
+           OR (c.at IS NULL AND {"(s.read_at IS NULL OR f.mtime > s.read_at)" if skips else "1"})
+        ORDER BY f.path"""
+
+
 def chunk_staleness(db_path) -> "dict | None":
     """How far the chunk vectors lag the file index, or None if there's nothing to compare.
 
     `vault_indexer.py summary` refreshes `files` but never embeds, so the vectors
     silently fall behind: a whole folder of new notes can have no chunks at all. The signal is
-    notes whose mtime is newer than the vectors, not the DB's own mtime: `summary`
-    touches the DB even when nothing new needs embedding.
+    per note — mtime newer than its own chunks' `embedded_at`, or no chunks at all — not the
+    DB's mtime (`summary` touches it daily) and not the matrix's mtime, which every run
+    rewrites even when the embedding backend was down and nothing was embedded.
+    `built` (the matrix mtime) is only for the "how old" part of the message.
     """
     vec_path = chunk_vectors_path(db_path)
     if not vec_path.exists() or not Path(db_path).exists():
@@ -250,13 +291,12 @@ def chunk_staleness(db_path) -> "dict | None":
     conn = sqlite3.connect(db_path)
     try:
         changed = conn.execute(
-            "SELECT COUNT(*) FROM files WHERE mtime > ?", (built,)
-        ).fetchone()[0]
+            f"SELECT COUNT(*) FROM ({changed_files_sql(conn)})").fetchone()[0]
     except sqlite3.OperationalError:
         return None
     finally:
         conn.close()
-    return {"built": built, "changed_since": changed}
+    return {"built": built, "changed_since": changed, "db": str(Path(db_path).resolve())}
 
 
 def format_staleness(stale: dict, now: "float | None" = None) -> "str | None":
@@ -266,10 +306,13 @@ def format_staleness(stale: dict, now: "float | None" = None) -> "str | None":
     import time
     days = int(((now or time.time()) - stale["built"]) // 86400)
     built = time.strftime("%Y-%m-%d", time.localtime(stale["built"]))
+    # Name the index when it isn't the default, or the advice refreshes the wrong one.
+    db = stale.get("db")
+    target = f" --db {db}" if db and Path(db) != default_db_path().resolve() else ""
     return (
         f"⚠ Search index is stale: embeddings built {built} ({days}d ago), "
-        f"{stale['changed_since']} notes changed since. "
-        f"Refresh: python3 embed_chunks.py"
+        f"{stale['changed_since']} notes changed since they were embedded. "
+        f"Refresh: python3 embed_chunks.py{target}"
     )
 
 
@@ -294,6 +337,14 @@ def ensure_chunk_schema(conn: sqlite3.Connection) -> None:
     """)
     conn.execute("CREATE INDEX IF NOT EXISTS chunk_idx_path ON chunks(path)")
     conn.execute("CREATE INDEX IF NOT EXISTS chunk_idx_vecrow ON chunks(vec_row)")
+    # Files that were read but chunked to nothing (empty, or unreadable). Without a
+    # record of them they have no chunks and are re-selected on every run forever.
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS chunk_skips (
+            path    TEXT PRIMARY KEY,
+            read_at REAL NOT NULL
+        )
+    """)
     conn.commit()
 
 

@@ -30,18 +30,31 @@ one history. The source vault's own `0.4.1`, `0.5.0` and `0.6.0` are folded in b
   `--limit` implies `--full`.
 - **Near-atomic writes.** The matrix goes to a `.tmp` file and is renamed after the `chunks`
   table commits, so an interrupted run leaves the old store intact. A file whose chunks fail
-  to embed keeps its old chunks and is retried next run, instead of being left half-replaced.
+  to embed keeps its old chunks (incremental) or gets none (full), and is retried next run,
+  instead of being left half-replaced. A run in which no chunk embeds (backend down, bad
+  token) changes nothing and exits 1, rather than writing an empty store.
+- **`embedded_at` is the time the file was read**, not the time its chunks embedded, so a
+  note saved mid-run still reads as newer than its chunks and is picked up next run.
+- **A `chunk_skips` table** records files that were read but chunked to nothing (empty or
+  unreadable), so they aren't re-read on every run and "Nothing to do" can happen.
 - **A stale-index warning.** `search.py` prints a one-line warning to stderr when notes have
-  changed since the vectors were built (`common.chunk_staleness()` / `format_staleness()`).
+  changed since they were embedded (`common.chunk_staleness()` / `format_staleness()`). It
+  is judged per note against its own chunks, the same query the incremental run uses, so a
+  run that rewrote the matrix without embedding can't hide it. It names `--db` when the
+  index isn't the default.
 - **An OpenAI-compatible embedding backend**, selected with `SECOND_BRAIN_EMBED_API=openai`
   (`SECOND_BRAIN_EMBED_URL`, and `SECOND_BRAIN_EMBED_TOKEN` or `_TOKEN_CMD`, cached 30 min).
-  Ollama stays the default.
+  Ollama stays the default. A token command that fails or prints nothing is an error, and
+  the failure is remembered for 60 s so a batch run doesn't re-run it once per chunk.
 - **`subset_index.py`**: copies part of the `files` table, by path prefix, into a separate
-  index DB, for project-scoped RAG with its own embedding model.
+  index DB, for project-scoped RAG with its own embedding model. Prefixes match literally
+  and case-sensitively (not `LIKE`), and `--out` naming the source index is refused.
 - **`ask.py`**: retrieves chunks, then streams an answer from an OpenAI-compatible chat
   endpoint, citing paths. There is no default endpoint or model: set
   `SECOND_BRAIN_CHAT_URL` / `_MODEL` or pass `--endpoint` / `--model`; it exits before
   retrieving if either is missing. With no token configured it sends no auth header.
+  Endpoint errors, HTTP or in-stream, end the run with a one-line message, not a traceback
+  or an empty answer.
 - **`benchmark.py` recall@3.** A probe may carry `expect` (file stems that count as a right
   answer) and a `group`; the run then reports per group how many have a right answer in the
   top 3 at or above `MIN_SCORE`, the hook's floor. `probes.example.json` shows the shape.
@@ -51,7 +64,7 @@ one history. The source vault's own `0.4.1`, `0.5.0` and `0.6.0` are folded in b
   deleted files, which every run retries.
 - Tests: `test_incremental.py`, `test_staleness.py`, `test_openai_backend.py`, `test_ask.py`,
   plus new cases in `test_embed_chunks.py`, `test_chunker.py` and `test_benchmark.py`.
-  Suite 124 → 185.
+  Suite 124 → 201.
 
 ### Changed
 - **The chunker keeps frontmatter `description:` as context.** `frontmatter_description()`

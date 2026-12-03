@@ -60,6 +60,7 @@ import vault_config  # noqa: E402
 from chunker import DEFAULT_MAX_CHUNKS, DEFAULT_TARGET_CHARS, chunk_markdown  # noqa: E402
 from common import (  # noqa: E402
     EMBED_MODEL,
+    changed_files_sql,
     chunk_vectors_path,
     default_db_path,
     embed,
@@ -106,11 +107,15 @@ def root_holds_index(conn: sqlite3.Connection, vault_root: Path,
 
 def plan_chunks(conn: sqlite3.Connection, vault_root: Path, target: int,
                 max_chunks: int, limit: int | None = None,
-                paths: list[str] | None = None) -> tuple[list, int, int]:
+                paths: list[str] | None = None,
+                read_at: dict | None = None) -> tuple[list, int, int]:
     """Chunk every indexed file (or just `paths`). Reads files, embeds nothing, writes nothing.
 
     Returns (records, files_chunked, files_unreadable) where each record is
-    (path, ordinal, heading, body, text_to_embed).
+    (path, ordinal, heading, body, text_to_embed). If `read_at` is given it is filled
+    with {path: time the file was read} for every path tried, readable or not. That
+    time, not the time of embedding, becomes `embedded_at`: a save that lands after
+    the read but before the embed then still reads as newer than the chunks.
     """
     if paths is None:
         paths = [r[0] for r in conn.execute("SELECT path FROM files ORDER BY path")]
@@ -119,6 +124,8 @@ def plan_chunks(conn: sqlite3.Connection, vault_root: Path, target: int,
     records, ok, bad = [], 0, 0
     for p in paths:
         f = vault_root / p
+        if read_at is not None:
+            read_at[p] = time.time()
         try:
             text = f.read_text(encoding="utf-8", errors="replace")
         except OSError:
@@ -135,15 +142,11 @@ def select_changed(conn: sqlite3.Connection) -> tuple[list[str], list[str]]:
     """(paths to re-embed, paths whose chunks should go) for an incremental run.
 
     Keyed per file on `embedded_at`, not on the matrix's mtime, so a file that failed
-    to embed keeps its old `embedded_at` and is retried next run. Files that chunk to
-    nothing (empty or unreadable) have no chunks, so they're re-read every run; that's cheap.
+    to embed keeps its old `embedded_at` (or has no chunks) and is retried next run.
+    Files that chunked to nothing (empty or unreadable) are recorded in `chunk_skips`
+    and re-read only when their mtime moves past that record.
     """
-    changed = [r[0] for r in conn.execute("""
-        SELECT f.path FROM files f
-        LEFT JOIN (SELECT path, MIN(embedded_at) AS at FROM chunks GROUP BY path) c
-          ON c.path = f.path
-        WHERE c.at IS NULL OR f.mtime > c.at
-        ORDER BY f.path""")]
+    changed = [r[0] for r in conn.execute(changed_files_sql(conn))]
     gone = [r[0] for r in conn.execute(
         "SELECT DISTINCT path FROM chunks WHERE path NOT IN (SELECT path FROM files) "
         "ORDER BY path")]
@@ -171,12 +174,14 @@ def incremental_blocker(conn: sqlite3.Connection, vec_path: Path) -> str | None:
     return None
 
 
-def embed_records(records: list) -> tuple:
+def embed_records(records: list, read_at: dict | None = None) -> tuple:
     """Embed each record. Returns (matrix, done, failed_paths).
 
     `done` is [(record_index, embedded_at)] for every chunk that embedded; `failed_paths`
-    holds any file with at least one chunk that didn't.
+    holds any file with at least one chunk that didn't. `embedded_at` is the file's read
+    time from `read_at` (see `plan_chunks`), else now.
     """
+    read_at = read_at or {}
     import numpy as np
     matrix = None                         # sized on the first vector: the model sets the dimension
     done, failed, errors = [], set(), 0
@@ -188,7 +193,7 @@ def embed_records(records: list) -> tuple:
                 matrix = np.zeros((len(records), v.shape[0]), dtype="float32")
             n = float(np.linalg.norm(v))
             matrix[i] = v / n if n else v     # normalise once, at write time
-            done.append((i, time.time()))
+            done.append((i, read_at.get(path, time.time())))
         except Exception as exc:
             errors += 1
             failed.add(path)
@@ -233,7 +238,20 @@ def merge_incremental(old_rows: list, old_matrix, records: list, new_matrix,
     return rows, matrix
 
 
-def write_store(conn: sqlite3.Connection, vec_path: Path, rows: list, matrix) -> None:
+def write_skips(conn: sqlite3.Connection, skips: list) -> None:
+    """Record files that chunked to nothing, and forget skips that no longer apply.
+
+    `skips` is [(path, read_at)]. A skip goes once its path has chunks or has left the
+    index. Doesn't commit; the caller does, with the rest of its writes.
+    """
+    ensure_chunk_schema(conn)
+    conn.executemany("INSERT OR REPLACE INTO chunk_skips (path, read_at) VALUES (?, ?)", skips)
+    conn.execute("DELETE FROM chunk_skips WHERE path NOT IN (SELECT path FROM files) "
+                 "OR path IN (SELECT path FROM chunks)")
+
+
+def write_store(conn: sqlite3.Connection, vec_path: Path, rows: list, matrix,
+                skips: list = ()) -> None:
     """Replace the `chunks` table and the matrix, with the two swaps back to back.
 
     The matrix goes to a temp file first, so an interrupted run leaves the old store
@@ -248,6 +266,7 @@ def write_store(conn: sqlite3.Connection, vec_path: Path, rows: list, matrix) ->
     conn.executemany(
         "INSERT INTO chunks (id, path, ordinal, heading, body, vec_row, model, embedded_at) "
         "VALUES (?,?,?,?,?,?,?,?)", rows)
+    write_skips(conn, list(skips))
     conn.commit()
     os.replace(tmp, vec_path)
 
@@ -349,15 +368,19 @@ def main() -> None:
             return
 
     t0 = time.time()
+    read_at: dict = {}
     records, ok, bad = plan_chunks(conn, vault_root, args.target, args.max_chunks, args.limit,
-                                   paths=changed)
+                                   paths=changed, read_at=read_at)
     print(f"Chunked {ok:,} files ({bad} unreadable) -> {len(records):,} chunks "
           f"in {time.time() - t0:.1f}s", file=sys.stderr)
+    has_chunks = {r[0] for r in records}
+    skips = [(p, at) for p, at in read_at.items() if p not in has_chunks]
 
     if incremental and not records and not gone and not args.dry_run:
-        # Only empty/unreadable files "changed". Touch the matrix so the staleness
-        # check, which compares note mtimes to it, stops warning about them.
-        os.utime(vec_path)
+        # Only empty/unreadable files "changed". Record them so they aren't selected
+        # again until they change; the vectors themselves are untouched.
+        write_skips(conn, skips)
+        conn.commit()
         print("Nothing to embed: the changed files have no chunkable text.", file=sys.stderr)
         conn.close()
         return
@@ -392,7 +415,15 @@ def main() -> None:
 
     import numpy as np
     t0 = time.time()
-    new_matrix, done, failed = embed_records(records)
+    new_matrix, done, failed = embed_records(records, read_at)
+
+    if records and not done:
+        # The backend is down or misconfigured. Writing now would replace a good store
+        # with an empty one (full) or rewrite it for nothing (incremental).
+        print(f"\nerror: none of {len(records):,} chunks embedded; the store was not changed.",
+              file=sys.stderr)
+        conn.close()
+        sys.exit(1)
 
     if incremental:
         old_rows = conn.execute(
@@ -402,10 +433,13 @@ def main() -> None:
             old_rows, np.load(vec_path, mmap_mode="r"), records, new_matrix,
             done, failed, set(changed) | set(gone))
     else:
-        rows = [(n, *records[i][:4], n, EMBED_MODEL, at) for n, (i, at) in enumerate(done)]
-        matrix = new_matrix[[i for i, _ in done]].reshape(-1, new_matrix.shape[1])
+        # A file with any failed chunk gets none of its chunks, so it has no chunks
+        # and the next incremental run retries it instead of keeping it half-embedded.
+        kept = [(i, at) for i, at in done if records[i][0] not in failed]
+        rows = [(n, *records[i][:4], n, EMBED_MODEL, at) for n, (i, at) in enumerate(kept)]
+        matrix = new_matrix[[i for i, _ in kept]].reshape(-1, new_matrix.shape[1])
 
-    write_store(conn, vec_path, rows, matrix)
+    write_store(conn, vec_path, rows, matrix, skips)
     conn.close()
 
     mode = "incremental" if incremental else "full"
