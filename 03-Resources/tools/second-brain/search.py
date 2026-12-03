@@ -23,7 +23,9 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from common import (  # noqa: E402
     DEFAULT_TOP_K,
+    chunk_staleness,
     default_db_path,
+    format_staleness,
     embed,
     format_chunk_hits,
     retrieve_chunks,
@@ -66,6 +68,10 @@ def main():
     if not db_path.exists():
         print(f"DB not found: {db_path}", file=sys.stderr)
         sys.exit(1)
+
+    warning = format_staleness(chunk_staleness(db_path))
+    if warning:
+        print(warning, file=sys.stderr)
 
     if not args.legacy:
         exclude = ("04-Archive/",) if args.no_archive else ()

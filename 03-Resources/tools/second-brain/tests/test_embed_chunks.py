@@ -14,6 +14,12 @@ The contract these tests pin:
     - counts a missing file as unreadable instead of raising, so the caller can
       tell "wrong root" (everything unreadable) from "a few files moved"
 
+  root_holds_index(conn, vault_root)
+    - True when any of the first indexed paths exists under the root, or the index
+      is empty; False only when none does
+    - main() checks it before any run, so an incremental run whose changed rows are
+      all for deleted files is not mistaken for a wrong root
+
 No network: nothing here calls Ollama. numpy is not imported by these paths.
 """
 import json
@@ -23,7 +29,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
-from embed_chunks import VAULT_ENV, plan_chunks, resolve_vault_root  # noqa: E402
+from embed_chunks import VAULT_ENV, plan_chunks, resolve_vault_root, root_holds_index  # noqa: E402
 
 
 def make_vault(root: Path) -> Path:
@@ -93,3 +99,18 @@ class TestPlanChunks:
         conn = db_with_paths(["notes/a.md", "notes/b.md"])
         records, ok, bad = plan_chunks(conn, wrong_root, target=1500, max_chunks=40)
         assert (ok, bad, records) == (0, 2, [])
+
+
+class TestRootHoldsIndex:
+    def test_true_when_an_indexed_path_exists(self, tmp_path):
+        vault = make_vault(tmp_path / "vault")
+        (vault / "a.md").write_text("# A\n")
+        assert root_holds_index(db_with_paths(["a.md", "gone.md"]), vault)
+
+    def test_false_when_none_exists(self, tmp_path):
+        wrong_root = tmp_path / "elsewhere"
+        wrong_root.mkdir()
+        assert not root_holds_index(db_with_paths(["a.md", "b.md"]), wrong_root)
+
+    def test_empty_index_passes(self, tmp_path):
+        assert root_holds_index(db_with_paths([]), tmp_path)

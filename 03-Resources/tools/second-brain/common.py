@@ -19,6 +19,12 @@ no code edit:
   SECOND_BRAIN_OLLAMA_URL   default http://localhost:11434/api/embeddings
   SECOND_BRAIN_EMBED_MODEL  default nomic-embed-text
   SECOND_BRAIN_DB           default ../vault-indexer/vault-index.db
+
+An OpenAI-compatible endpoint (vLLM, a gateway, Ollama's /v1) is selected with
+SECOND_BRAIN_EMBED_API=openai:
+  SECOND_BRAIN_EMBED_URL        e.g. https://<gateway>/v1/embeddings
+  SECOND_BRAIN_EMBED_TOKEN      bearer token, or
+  SECOND_BRAIN_EMBED_TOKEN_CMD  command that prints one (e.g. `gcloud auth print-identity-token`)
 """
 
 import json
@@ -33,6 +39,12 @@ DB_NAME = "vault-index.db"
 
 OLLAMA_URL = os.environ.get("SECOND_BRAIN_OLLAMA_URL", "http://localhost:11434/api/embeddings")
 EMBED_MODEL = os.environ.get("SECOND_BRAIN_EMBED_MODEL", "nomic-embed-text")
+EMBED_API = os.environ.get("SECOND_BRAIN_EMBED_API", "ollama")
+EMBED_URL = os.environ.get("SECOND_BRAIN_EMBED_URL", "http://localhost:11434/v1/embeddings")
+
+# Identity tokens expire after an hour; re-run the token command well inside that.
+TOKEN_TTL_SECONDS = 30 * 60
+_token_cache: dict = {}
 
 # Retrieval defaults. MIN_SCORE is the confidence floor below which a match is
 # noise rather than context — shared so the hook and the MCP tool can't drift.
@@ -48,13 +60,52 @@ def default_db_path() -> Path:
     return Path(__file__).resolve().parent.parent / "vault-indexer" / DB_NAME
 
 
+def bearer_token(env_prefix: str = "SECOND_BRAIN_EMBED") -> "str | None":
+    """`<prefix>_TOKEN`, else the cached output of `<prefix>_TOKEN_CMD`, else None."""
+    import subprocess
+    import time
+    token = os.environ.get(f"{env_prefix}_TOKEN")
+    if token:
+        return token
+    cmd = os.environ.get(f"{env_prefix}_TOKEN_CMD")
+    if not cmd:
+        return None
+    cached = _token_cache.get(cmd)
+    if cached and time.time() - cached[1] < TOKEN_TTL_SECONDS:
+        return cached[0]
+    token = subprocess.run(cmd, shell=True, check=True, capture_output=True,
+                           text=True).stdout.strip()
+    _token_cache[cmd] = (token, time.time())
+    return token
+
+
+def post_json(url: str, body: dict, token: "str | None", timeout: int) -> dict:
+    """POST `body` as JSON, with a bearer token when given; the parsed response."""
+    headers = {"Content-Type": "application/json"}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    req = urllib.request.Request(url, data=json.dumps(body).encode(), headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as response:
+            return json.loads(response.read())
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode(errors="replace")[:300]
+        raise RuntimeError(f"{url} returned HTTP {exc.code}: {detail}") from exc
+    except urllib.error.URLError as exc:
+        raise RuntimeError(f"{url} unreachable: {exc}") from exc
+
+
 def embed(text: str, timeout: int = 30) -> list[float]:
-    """Embedding vector for `text` from Ollama.
+    """Embedding vector for `text` from Ollama, or an OpenAI-compatible endpoint.
 
     `timeout` is a parameter because the callers have genuinely different
     budgets: a batch run can wait 30s for a slow first token, but the
     UserPromptSubmit hook sits in front of a human and must give up fast.
     """
+    if EMBED_API == "openai":
+        data = post_json(EMBED_URL, {"model": EMBED_MODEL, "input": text},
+                         bearer_token(), timeout)
+        return data["data"][0]["embedding"]
     payload = json.dumps({"model": EMBED_MODEL, "prompt": text}).encode()
     req = urllib.request.Request(
         OLLAMA_URL, data=payload, headers={"Content-Type": "application/json"}
@@ -182,6 +233,44 @@ def format_index_stats(stats: dict) -> str:
 # ---------------------------------------------------------------------------
 
 CHUNK_VECTORS_NAME = "vault-vectors.npy"
+
+
+def chunk_staleness(db_path) -> "dict | None":
+    """How far the chunk vectors lag the file index, or None if there's nothing to compare.
+
+    `vault_indexer.py summary` refreshes `files` but never embeds, so the vectors
+    silently fall behind: a whole folder of new notes can have no chunks at all. The signal is
+    notes whose mtime is newer than the vectors, not the DB's own mtime: `summary`
+    touches the DB even when nothing new needs embedding.
+    """
+    vec_path = chunk_vectors_path(db_path)
+    if not vec_path.exists() or not Path(db_path).exists():
+        return None
+    built = vec_path.stat().st_mtime
+    conn = sqlite3.connect(db_path)
+    try:
+        changed = conn.execute(
+            "SELECT COUNT(*) FROM files WHERE mtime > ?", (built,)
+        ).fetchone()[0]
+    except sqlite3.OperationalError:
+        return None
+    finally:
+        conn.close()
+    return {"built": built, "changed_since": changed}
+
+
+def format_staleness(stale: dict, now: "float | None" = None) -> "str | None":
+    """One-line stderr warning, or None when the vectors are current."""
+    if not stale or not stale["changed_since"]:
+        return None
+    import time
+    days = int(((now or time.time()) - stale["built"]) // 86400)
+    built = time.strftime("%Y-%m-%d", time.localtime(stale["built"]))
+    return (
+        f"⚠ Search index is stale: embeddings built {built} ({days}d ago), "
+        f"{stale['changed_since']} notes changed since. "
+        f"Refresh: python3 embed_chunks.py"
+    )
 
 
 def chunk_vectors_path(db_path) -> Path:

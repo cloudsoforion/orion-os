@@ -1,5 +1,5 @@
 {
-  "_comment": "Copy to probes.json and replace the SIGNAL queries with ones that mean something in YOUR vault. The NOISE probes are universal — keep them as they are; they are the control that proves the index measures meaning rather than structure.",
+  "_comment": "Copy to probes.json and replace the SIGNAL queries with ones that mean something in YOUR vault. The NOISE probes are universal — keep them as they are; they are the control that proves the index measures meaning rather than structure. Optional on a signal probe: `expect`, the file stems of notes that count as a right answer, and a `group`; with them, benchmark.py also reports recall@3.",
   "probes": [
     {
       "label": "exact title",
@@ -11,7 +11,11 @@
       "label": "how-to question",
       "query": "REPLACE ME — a real question whose answer is documented in your vault",
       "kind": "signal",
-      "why": "the everyday case: a question, not a keyword"
+      "why": "the everyday case: a question, not a keyword",
+      "expect": [
+        "REPLACE-ME-stem-of-the-note-that-answers-it"
+      ],
+      "group": "how-to"
     },
     {
       "label": "buried-answer question",

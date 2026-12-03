@@ -16,6 +16,10 @@ Specification enforced here:
 | `compare`       | Joins on label; unmatched labels survive with `delta: None`          |
 | `verdict`       | Flags separation ≤ 0 as the structure-not-meaning failure           |
 | `format_table`  | Renders without raising, including on an empty run                  |
+| `expect`        | Optional list of acceptable result names (file stems); validated    |
+| `rank_of`       | 1-based rank of the first acceptable hit, or None                   |
+| `recall_at`     | Per group: probes with an acceptable hit in the top k AND at or     |
+|                 | above the relevance floor; probes without `expect` don't count      |
 
 `benchmark.py` itself hits Ollama; nothing here does. Only the pure functions are
 covered, which is exactly the split CONTRIBUTING § Tests asks for.
@@ -30,8 +34,11 @@ sys.path.insert(0, str(Path(__file__).parent.parent))
 from benchmark import (  # noqa: E402
     compare,
     format_comparison,
+    format_recall,
     format_table,
     load_probes,
+    rank_of,
+    recall_at,
     separation,
     summarise,
     verdict,
@@ -156,3 +163,65 @@ class TestFormatting:
     def test_comparison_renders_new_probes(self):
         out = format_comparison(compare([summarise("a", "signal", [0.8])], []))
         assert "new" in out
+
+
+class TestExpect:
+    def test_accepts_expect_list_and_group(self):
+        doc = {"probes": [
+            {"label": "a", "query": "q", "kind": "signal", "expect": ["reference_x"], "group": "g"},
+            {"label": "b", "query": "asdfgh", "kind": "noise"}]}
+        assert load_probes(doc)[0]["expect"] == ["reference_x"]
+
+    def test_rejects_non_list_expect(self):
+        doc = {"probes": [{"label": "a", "query": "q", "kind": "signal", "expect": "reference_x"},
+                          {"label": "b", "query": "asdfgh", "kind": "noise"}]}
+        with pytest.raises(ValueError, match="expect"):
+            load_probes(doc)
+
+    def test_rejects_empty_expect(self):
+        doc = {"probes": [{"label": "a", "query": "q", "kind": "signal", "expect": []},
+                          {"label": "b", "query": "asdfgh", "kind": "noise"}]}
+        with pytest.raises(ValueError, match="expect"):
+            load_probes(doc)
+
+
+class TestRankOf:
+    def test_matches_on_file_stem(self):
+        assert rank_of(["reference_b"], ["reference_a.md", "reference_b.md"]) == 2
+
+    def test_first_acceptable_wins(self):
+        assert rank_of(["x", "y"], ["a.md", "y.md", "x.md"]) == 2
+
+    def test_none_when_absent(self):
+        assert rank_of(["x"], ["a.md", "b.md"]) is None
+
+    def test_matches_nested_paths_by_stem(self):
+        assert rank_of(["note"], ["folder/note.md"]) == 1
+
+
+class TestRecallAt:
+    ROWS = [
+        {"label": "1", "group": "self", "expect": ["a"], "rank": 1, "rank_score": 0.70},
+        {"label": "2", "group": "self", "expect": ["b"], "rank": 3, "rank_score": 0.60},
+        {"label": "3", "group": "self", "expect": ["c"], "rank": 4, "rank_score": 0.65},
+        {"label": "4", "group": "self", "expect": ["d"], "rank": 2, "rank_score": 0.50},
+        {"label": "5", "group": "terse", "expect": ["e"], "rank": None, "rank_score": None},
+        {"label": "n", "kind": "noise"},
+    ]
+
+    def test_counts_rank_and_floor_per_group(self):
+        got = recall_at(self.ROWS, k=3, floor=0.55)
+        assert got["self"]["hit"] == 2 and got["self"]["total"] == 4
+        assert got["self"]["misses"] == ["3", "4"]
+        assert got["terse"] == {"hit": 0, "total": 1, "misses": ["5"]}
+
+    def test_probes_without_expect_are_ignored(self):
+        assert "" not in recall_at(self.ROWS, k=3, floor=0.55)
+
+    def test_missing_group_is_default(self):
+        got = recall_at([{"label": "x", "expect": ["a"], "rank": 1, "rank_score": 0.9}], k=3, floor=0.5)
+        assert got == {"default": {"hit": 1, "total": 1, "misses": []}}
+
+    def test_format_recall_renders(self):
+        text = format_recall(recall_at(self.ROWS, k=3, floor=0.55), k=3, floor=0.55)
+        assert "self" in text and "2/4" in text and "recall@3" in text

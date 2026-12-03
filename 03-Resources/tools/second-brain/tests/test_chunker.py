@@ -7,12 +7,13 @@ This file is the specification. The table it encodes:
 | Decision            | Expected behaviour                                        |
 | ------------------- | --------------------------------------------------------- |
 | Frontmatter         | Stripped from body; `tags:` list returned separately       |
+| `description:`      | Top-level key returned separately, quotes stripped         |
 | `---` mid-document  | NOT frontmatter — it is a horizontal rule, body preserved  |
 | Unterminated `---`  | Whole file treated as body, no crash                       |
 | Headings            | Start a new section; trail is `H1 > H2 > H3`               |
 | Deeper→shallower    | Deeper levels cleared from the trail                       |
 | `#` inside a fence  | A shell comment, NOT a heading                             |
-| Context prefix      | `title > heading | tags` prepended to embedded text        |
+| Context prefix      | `title > heading | description | tags` prepended           |
 | Oversized paragraph | Hard-split at target_chars                                 |
 | Per-file cap        | Never exceeds max_chunks                                   |
 | Tiny/empty chunks   | Dropped                                                    |
@@ -25,7 +26,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
-from chunker import Chunk, chunk_markdown, strip_frontmatter  # noqa: E402
+from chunker import Chunk, chunk_markdown, frontmatter_description, strip_frontmatter  # noqa: E402
 
 
 class TestStripFrontmatter:
@@ -51,6 +52,32 @@ class TestStripFrontmatter:
     def test_no_frontmatter_is_passthrough(self):
         text = "# Just a heading\n\nand text"
         assert strip_frontmatter(text) == (text, [])
+
+
+class TestFrontmatterDescription:
+    def test_plain_value(self):
+        text = "---\nname: x\ndescription: How to reach space-0 control planes\n---\n\nBody."
+        assert frontmatter_description(text) == "How to reach space-0 control planes"
+
+    def test_quotes_are_stripped(self):
+        assert frontmatter_description('---\ndescription: "quoted: value"\n---\n') == "quoted: value"
+        assert frontmatter_description("---\ndescription: 'single'\n---\n") == "single"
+
+    def test_block_scalar_is_folded_to_one_line(self):
+        text = "---\ndescription: >\n  first line\n  second line\ntags:\n  - a\n---\n"
+        assert frontmatter_description(text) == "first line second line"
+
+    def test_nested_description_key_is_ignored(self):
+        text = "---\nmetadata:\n  description: nested\n---\n"
+        assert frontmatter_description(text) == ""
+
+    def test_absent_or_no_frontmatter_is_empty(self):
+        assert frontmatter_description("---\ntags:\n  - a\n---\nbody") == ""
+        assert frontmatter_description("# No frontmatter\n\ndescription: not a key") == ""
+
+    def test_description_line_is_not_a_tag(self):
+        _, tags = strip_frontmatter("---\ndescription: d\ntags:\n  - a\n---\n")
+        assert tags == ["a"]
 
 
 class TestHeadingTrail:
@@ -87,6 +114,14 @@ class TestContextPrefix:
         assert chunks
         assert chunks[0].text.startswith("My Note > Findings")
         assert "domain/k8s" in chunks[0].text
+
+    def test_embedded_text_carries_description(self):
+        text = ("---\nname: n\ndescription: Argo prunes only tracked objects\n"
+                "metadata:\n  type: reference\n---\n\nBody " + "detail " * 20)
+        chunks = chunk_markdown(text, title="reference_argocd")
+        assert chunks
+        assert all("Argo prunes only tracked objects" in c.text for c in chunks)
+        assert "Argo prunes" not in chunks[0].body
 
     def test_body_excludes_the_prefix(self):
         text = "# H\n\n" + "payload " * 20
