@@ -134,7 +134,6 @@ def answer(args, url: str, model: str) -> None:
         print(f"  {h['score']:.2f}  {h['path']}")
 
 
-
 def main() -> None:
     parser = argparse.ArgumentParser(description="Answer a question from the vault index")
     parser.add_argument("question")

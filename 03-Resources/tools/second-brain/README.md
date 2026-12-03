@@ -393,7 +393,7 @@ first time that test was written it found two bugs a populated vault could not s
 python3 -m pytest tests/
 ```
 
-185 tests. `test_incremental.py` pins incremental embedding and the near-atomic write;
+201 tests. `test_incremental.py` pins incremental embedding and the near-atomic write;
 `test_embed_chunks.py` pins vault-root resolution and the wrong-root check;
 `test_openai_backend.py` covers the OpenAI-compatible backend and `subset_index.py`;
 `test_ask.py` pins that `ask.py` has no default endpoint; `test_staleness.py` covers the
