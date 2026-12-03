@@ -11,7 +11,7 @@ from pathlib import Path
 import pytest
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
-from vault_indexer import scan_vault, open_db, format_daily_summary
+from vault_indexer import scan_vault, format_daily_summary
 
 
 def _set_mtime(p: Path, d: date):
@@ -191,6 +191,95 @@ class TestDeletedFiles:
         stats = scan_vault(empty, mem_db)
         assert (stats["scanned"], stats["removed"]) == (0, 0)
         assert _paths(mem_db) == {"notes/gone.md"}
+
+
+class TestRemovalGuards:
+    """Guards on removal: a wrong root or a missing part of the vault must not wipe rows."""
+
+    def _vault(self, root: Path, n: int) -> Path:
+        (root / "notes").mkdir(parents=True)
+        for i in range(n):
+            (root / "notes" / f"n{i:02}.md").write_text(f"# N{i}\n")
+        return root
+
+    def test_mass_removal_is_refused_and_says_why(self, tmp_path, mem_db):
+        vault = self._vault(tmp_path / "v", 40)
+        scan_vault(vault, mem_db)
+        for f in sorted((vault / "notes").iterdir())[:39]:
+            f.unlink()                              # e.g. an evicted sync folder
+        stats = scan_vault(vault, mem_db)
+        assert stats["removed"] == 0
+        assert "39 of 40 rows" in stats["removal_refused"]
+        assert len(_paths(mem_db)) == 40
+
+    def test_mass_removal_goes_through_when_allowed(self, tmp_path, mem_db):
+        vault = self._vault(tmp_path / "v", 40)
+        scan_vault(vault, mem_db)
+        for f in sorted((vault / "notes").iterdir())[:39]:
+            f.unlink()
+        stats = scan_vault(vault, mem_db, allow_mass_removal=True)
+        assert (stats["removed"], stats["removal_refused"]) == (39, None)
+
+    def test_removal_under_the_limit_is_not_refused(self, tmp_path, mem_db):
+        vault = self._vault(tmp_path / "v", 40)
+        scan_vault(vault, mem_db)
+        for f in sorted((vault / "notes").iterdir())[:10]:
+            f.unlink()
+        assert scan_vault(vault, mem_db)["removed"] == 10
+
+    def test_wrong_root_holding_one_note_removes_nothing(self, tmp_path, mem_db):
+        vault = self._vault(tmp_path / "v", 3)
+        scan_vault(vault, mem_db)
+        wrong = tmp_path / "wrong"
+        wrong.mkdir()
+        (wrong / "README.md").write_text("# Readme\n")
+        stats = scan_vault(wrong, mem_db)
+        assert stats["removed"] == 0
+        assert "last scanned at" in stats["removal_refused"]
+        assert {f"notes/n{i:02}.md" for i in range(3)} <= _paths(mem_db)
+
+    def test_moved_vault_with_nothing_missing_records_the_new_root(self, tmp_path, mem_db):
+        vault = self._vault(tmp_path / "v", 3)
+        scan_vault(vault, mem_db)
+        moved = tmp_path / "moved"
+        vault.rename(moved)
+        assert scan_vault(moved, mem_db)["removal_refused"] is None
+        (moved / "notes" / "n00.md").unlink()
+        assert scan_vault(moved, mem_db)["removed"] == 1
+
+    @pytest.mark.skipif(hasattr(os, "geteuid") and os.geteuid() == 0,
+                        reason="root can list a mode-000 directory")
+    def test_rows_under_an_unreadable_directory_are_kept(self, tmp_path, mem_db):
+        vault = self._vault(tmp_path / "v", 2)
+        (vault / "locked").mkdir()
+        (vault / "locked" / "x.md").write_text("# X\n")
+        scan_vault(vault, mem_db)
+        (vault / "locked").chmod(0)
+        try:
+            stats = scan_vault(vault, mem_db)
+        finally:
+            (vault / "locked").chmod(0o755)
+        assert stats["removed"] == 0
+        assert "locked/x.md" in _paths(mem_db)
+
+    def test_folders_scan_of_an_emptied_folder_removes_its_rows(self, tmp_vault, mem_db):
+        (tmp_vault / "work").mkdir()
+        (tmp_vault / "work" / "w.md").write_text("# W\n")
+        scan_vault(tmp_vault, mem_db)
+        (tmp_vault / "work" / "w.md").unlink()
+        stats = scan_vault(tmp_vault, mem_db, folders=["work"])
+        assert stats["removed"] == 1
+        assert "work/w.md" not in _paths(mem_db)
+
+    def test_row_for_another_spelling_of_a_seen_file_is_removed(self, tmp_vault, mem_db):
+        """On a case-insensitive filesystem `Notes/file-a.md` opens `notes/file-a.md`.
+        A symlinked directory (which os.walk doesn't follow) stands in for that here."""
+        (tmp_vault / "Alias").symlink_to(tmp_vault / "notes", target_is_directory=True)
+        _add_row(mem_db, "Alias/file-a.md")
+        stats = scan_vault(tmp_vault, mem_db)
+        assert stats["removed"] == 1
+        assert "Alias/file-a.md" not in _paths(mem_db)
+        assert "notes/file-a.md" in _paths(mem_db)
 
 
 class TestDailySummaryExcludesMovedOnlyFiles:

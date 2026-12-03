@@ -22,10 +22,19 @@ status: active
   anything keyed on that table kept serving it: second-brain drops a path's chunks only once
   it leaves `files`, so a deleted note stayed searchable. After the walk, a row is deleted
   when the walk covered its path (inside `--folders`, when given), didn't see it, and the file
-  really doesn't exist. Rows for files the walk skips on purpose (pruned dirs) stay, and a
-  walk that finds no files at all removes nothing, so a wrong or empty root can't empty the
-  index. `index` and `summary` print a `removed=` count.
-- Tests: `TestDeletedFiles` in `tests/test_scan.py` (6). Suite 52 → 58.
+  really doesn't exist, or is a file the walk saw under another spelling (a case or
+  Unicode-normalisation rename on macOS or Windows). Rows for files the walk skips on
+  purpose (pruned dirs) stay, as do rows under a directory the walk couldn't read.
+  `index` and `summary` print a `removed=` count.
+- **Guards against removing what isn't deleted.** A walk that finds no `.md` file anywhere in
+  the vault removes nothing (a wrong or empty root; with `--folders` the whole vault counts,
+  so an emptied folder still loses its rows). A scan also removes nothing, and prints why,
+  when the vault root differs from the one recorded on the last scan (new `meta` table) or
+  when more than 10 rows and 25% of the index would go: a wrong root holding a few notes,
+  an unmounted volume, an evicted sync folder. `--allow-mass-removal` overrides both. A
+  vault moved with nothing missing just records its new root.
+- Tests: `TestDeletedFiles` (6) and `TestRemovalGuards` (8) in `tests/test_scan.py`.
+  Suite 52 → 66.
 
 ## [0.8.0] — 2026-08-08
 

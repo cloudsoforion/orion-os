@@ -85,7 +85,7 @@ the same way after any change.
 
 | Tool | README | CHANGELOG | Tests | requirements | Config from `vault_config` |
 | --- | --- | --- | --- | --- | --- |
-| vault-indexer | ✅ | ✅ | ✅ 58 | n/a (stdlib) | ✅ |
+| vault-indexer | ✅ | ✅ | ✅ 66 | n/a (stdlib) | ✅ |
 | second-brain | ✅ | ✅ | ✅ 201 | ✅ | n/a (own `common.py`) |
 | process_frontmatter | ✅ | ✅ | ✅ 51 | ✅ | ✅ |
 | stamp-out | ✅ | ✅ | ✅ 27 | n/a | ✅ |

@@ -14,6 +14,7 @@ Usage:
   python vault_indexer.py index
   python vault_indexer.py index --reindex
   python vault_indexer.py index --folders 00-Inbox/work 02-Projects
+  python vault_indexer.py index --allow-mass-removal   # after deleting many notes at once
 
   python vault_indexer.py summary
   python vault_indexer.py summary --date 2026-05-20
@@ -52,6 +53,12 @@ DB_NAME = "vault-index.db"
 FRONTMATTER_RE = re.compile(r"^---\s*\n(.*?)\n---\s*\n", re.DOTALL)
 HEADING_RE = re.compile(r"^(#{1,3})\s+(.+)$", re.MULTILINE)
 WORK_FOLDER_RE = re.compile(r"^\d{8}-")
+
+# One scan may remove at most this many rows, or this share of the index, whichever is
+# larger, unless --allow-mass-removal. Past that it's likelier a wrong root or a missing
+# part of the vault (an unmounted volume, an evicted sync folder) than real deletions.
+MASS_REMOVAL_FLOOR = 10
+MASS_REMOVAL_SHARE = 0.25
 
 
 def _content_hash(text: str) -> str:
@@ -178,9 +185,13 @@ def scan_vault(
     folders: list[str] | None = None,
     reindex: bool = False,
     config: dict | None = None,
+    allow_mass_removal: bool = False,
 ) -> dict:
+    """Bring `files` in line with the vault. Returns counts, plus `removal_refused`:
+    None, or why rows for missing files were kept (see `_remove_deleted`)."""
     config = config or vault_config.DEFAULTS
-    stats = {"scanned": 0, "new": 0, "updated": 0, "moved": 0, "unchanged": 0, "removed": 0}
+    stats = {"scanned": 0, "new": 0, "updated": 0, "moved": 0, "unchanged": 0, "removed": 0,
+             "removal_refused": None}
 
     cur = conn.execute("SELECT path, inode, mtime, size, content_hash, content_mtime FROM files")
     db_by_path: dict[str, dict] = {}
@@ -193,9 +204,12 @@ def scan_vault(
         db_by_inode[inode] = path
 
     now = datetime.now().timestamp()
-    seen: set[str] = set()
+    walk = _Walk()
 
-    for dirpath, dirnames, filenames in os.walk(vault_root):
+    # os.walk skips a directory it can't list without saying so; record it, so rows
+    # under it aren't mistaken for deleted files.
+    for dirpath, dirnames, filenames in os.walk(
+            vault_root, onerror=lambda e: walk.unreadable.append(e.filename)):
         vault_config.prune_dirs(dirnames, config)
 
         for filename in filenames:
@@ -204,15 +218,17 @@ def scan_vault(
 
             full_path = Path(dirpath) / filename
             rel_path = str(full_path.relative_to(vault_root))
+            walk.found_any = True
 
             if folders and not any(rel_path.startswith(f) for f in folders):
                 continue
-            seen.add(rel_path)
+            walk.seen.add(rel_path)
 
             try:
                 st = os.stat(full_path)
             except OSError:
                 continue
+            walk.ids.add((st.st_dev, st.st_ino))
 
             inode = st.st_ino
             mtime = st.st_mtime
@@ -277,30 +293,79 @@ def scan_vault(
                 "content_hash": new_hash, "content_mtime": content_mtime_val,
             }
 
-    stats["removed"] = _remove_deleted(vault_root, conn, db_by_path, seen, folders)
+    stats["removed"], stats["removal_refused"] = _remove_deleted(
+        vault_root, conn, db_by_path, walk, folders, allow_mass_removal)
     conn.commit()
     return stats
 
 
+class _Walk:
+    """What one walk of the vault saw, for `_remove_deleted`."""
+
+    def __init__(self) -> None:
+        self.seen: set[str] = set()                 # in-scope .md paths
+        self.ids: set[tuple[int, int]] = set()      # (st_dev, st_ino) of those files
+        self.found_any = False                      # any .md anywhere, in scope or not
+        self.unreadable: list[str] = []             # dirs os.walk couldn't list
+
+
 def _remove_deleted(vault_root: Path, conn: sqlite3.Connection, db_by_path: dict,
-                    seen: set[str], folders: list[str] | None) -> int:
-    """Delete rows whose file is gone from disk. Returns how many.
+                    walk: _Walk, folders: list[str] | None,
+                    allow_mass_removal: bool = False) -> tuple[int, "str | None"]:
+    """Delete rows whose file is gone from disk. Returns (how many, why none were, or None).
 
     Without this a deleted note keeps its row forever, and anything keyed on `files`
     (second-brain drops a path's chunks only once it leaves the table) keeps serving it.
-    A row goes only if the walk covered its path (inside `folders`, when given), didn't
-    see it, and the file really doesn't exist, so rows for files the walk skips on
-    purpose (pruned dirs) stay. A walk that saw no files at all removes nothing: that is
-    a wrong or empty root, not a vault whose every note was deleted.
+
+    A row goes when the walk covered its path (inside `folders`, when given), didn't see
+    it, and either the file doesn't exist or it is a file the walk saw under another
+    spelling (a case or Unicode-normalisation rename on a filesystem that ignores
+    those). Rows for files the walk skips on purpose (pruned dirs) stay, as do rows
+    under a directory the walk couldn't read.
+
+    Nothing is removed when:
+      * the walk found no .md file anywhere in the vault: a wrong or empty root;
+      * the vault root differs from the one recorded on the last scan;
+      * more rows would go than MASS_REMOVAL_FLOOR and MASS_REMOVAL_SHARE of the index;
+    unless `allow_mass_removal`. The last two return a reason for the caller to print.
     """
-    if not seen:
-        return 0
-    gone = [p for p in db_by_path
-            if p not in seen
-            and (not folders or any(p.startswith(f) for f in folders))
-            and not (vault_root / p).exists()]
+    if not walk.found_any:
+        return 0, None
+    root = str(Path(vault_root).resolve())
+    skip = [str(Path(d).resolve().relative_to(root)) + os.sep for d in walk.unreadable
+            if Path(d).resolve().is_relative_to(root)]
+    gone = []
+    for p in db_by_path:
+        if p in walk.seen or (folders and not any(p.startswith(f) for f in folders)):
+            continue
+        if any(p.startswith(d) for d in skip):
+            continue
+        try:
+            st = os.stat(vault_root / p)
+        except FileNotFoundError:
+            gone.append(p)
+            continue
+        except OSError:
+            continue                                # there, but unreadable: keep it
+        if (st.st_dev, st.st_ino) in walk.ids:
+            gone.append(p)                          # an old spelling of a seen file
+
+    conn.execute("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT)")
+    stored = conn.execute("SELECT value FROM meta WHERE key = 'vault_root'").fetchone()
+    refused = None
+    if gone and not allow_mass_removal:
+        limit = max(MASS_REMOVAL_FLOOR, int(MASS_REMOVAL_SHARE * len(db_by_path)))
+        if stored and stored[0] != root:
+            refused = (f"the index was last scanned at {stored[0]}, not {root}; "
+                       f"{len(gone)} rows look deleted")
+        elif len(gone) > limit:
+            refused = (f"{len(gone)} of {len(db_by_path)} rows look deleted, more than "
+                       f"the limit of {limit}")
+    if refused:
+        return 0, refused
     conn.executemany("DELETE FROM files WHERE path = ?", [(p,) for p in gone])
-    return len(gone)
+    conn.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('vault_root', ?)", (root,))
+    return len(gone), None
 
 
 def build_summary_body(rows: list, title: str) -> str:
@@ -433,6 +498,11 @@ def main():
 
     # index flags
     parser.add_argument("--reindex", action="store_true", help="Force re-read all files regardless of mtime")
+    parser.add_argument(
+        "--allow-mass-removal", action="store_true",
+        help=f"Remove rows for missing files even when more than {MASS_REMOVAL_FLOOR} rows "
+             f"and {MASS_REMOVAL_SHARE:.0%} of the index would go, or the vault root changed"
+    )
 
     # summary flags (mutually exclusive: single date vs range)
     date_group = parser.add_mutually_exclusive_group()
@@ -467,23 +537,33 @@ def main():
 
     conn = open_db(db_path)
 
+    def warn_refused(stats: dict) -> None:
+        if stats["removal_refused"]:
+            print(f"⚠ Kept rows for missing files: {stats['removal_refused']}. "
+                  "If those files really are gone, re-run with --allow-mass-removal.",
+                  file=sys.stderr)
+
     if args.command == "index":
         stats = scan_vault(vault_root, conn, folders=args.folders,
-                           reindex=args.reindex, config=config)
+                           reindex=args.reindex, config=config,
+                           allow_mass_removal=args.allow_mass_removal)
         print(
             f"scanned={stats['scanned']}  new={stats['new']}  "
             f"updated={stats['updated']}  moved={stats['moved']}  "
             f"unchanged={stats['unchanged']}  removed={stats['removed']}",
             file=sys.stderr,
         )
+        warn_refused(stats)
 
     elif args.command == "summary":
-        stats = scan_vault(vault_root, conn, folders=args.folders, config=config)
+        stats = scan_vault(vault_root, conn, folders=args.folders, config=config,
+                           allow_mass_removal=args.allow_mass_removal)
         print(
             f"indexed: new={stats['new']} updated={stats['updated']} moved={stats['moved']} "
             f"removed={stats['removed']}",
             file=sys.stderr,
         )
+        warn_refused(stats)
 
         if args.from_date:
             # Range summary — timestamped filename prevents overwrite on re-runs

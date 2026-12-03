@@ -19,9 +19,10 @@ Until now [[03-Resources/tools/vault-indexer/README|vault-indexer]] never remove
 ## What changed
 
 - **After the walk, rows for deleted files are removed.** A row goes when the walk covered its path (inside `--folders`, when given), didn't see it, and the file really doesn't exist.
-- **What stays:** rows for files the walk skips on purpose (pruned dirs). A walk that finds no files at all removes nothing, so a wrong or empty root can't empty the index.
+- **What stays:** rows for files the walk skips on purpose (pruned dirs) and rows under a directory the walk couldn't read. A row whose path is another spelling of a file the walk saw (a case-only rename on macOS or Windows) goes.
+- **Guards.** A walk that finds no `.md` anywhere removes nothing. A scan whose vault root differs from the last one, or that would remove more than 10 rows and 25% of the index, removes nothing and says why: a wrong root holding a few notes, an unmounted volume or an evicted sync folder would otherwise wipe rows and, on the next embed, their chunks. `--allow-mass-removal` overrides.
 - **`index` and `summary` print `removed=`.** The next `embed_chunks.py` run then drops those paths' chunks on its own.
 
 ## Checks
 
-- vault-indexer suite 52 → 58, with 6 new tests for deletion, moves, `--folders` scope, pruned dirs and the empty-walk guard. Every tool's suite passes, run per tool as CI does.
+- vault-indexer suite 52 → 66, with 14 new tests for deletion, moves, `--folders` scope, pruned dirs, unreadable dirs, case-only renames, and the empty-walk, root-change and mass-removal guards. Every tool's suite passes, run per tool as CI does.

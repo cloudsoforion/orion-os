@@ -20,7 +20,7 @@ Incremental file tracker for an Obsidian vault. Maintains a SQLite index so dail
 - `os.stat` every `.md` file (fast — just syscalls), compare `(mtime, size)` against the DB
 - Only reads file content when a file actually changed
 - Tracks **inodes** to detect moves/renames without re-reading content
-- Drops the row of a file **deleted from disk**, within the folders it scanned, so nothing downstream keeps serving it *(v0.8.1)*
+- Drops the row of a file **deleted from disk**, within the folders it scanned, so nothing downstream keeps serving it. It removes nothing when the vault root changed or more than 10 rows and 25% of the index would go (likelier a wrong root or a missing volume) unless `--allow-mass-removal` *(v0.8.1)*
 - Tracks a **`content_hash`** so a *move* (which bumps mtime but not content) isn't mistaken for an edit — the daily summary uses `content_mtime` (advances only on a real content change), so moved-only files don't pollute it. *(v0.6.0)*
 
 ## Commands
@@ -61,6 +61,7 @@ python vault_indexer.py summary --output-dir /tmp/vault-summaries
 |---|---|---|
 | `--reindex` | `index` | force-read every file (ignore the mtime/size skip) |
 | `--folders F [F …]` | `index`, `summary` | restrict to files under these path prefixes |
+| `--allow-mass-removal` | `index`, `summary` | remove rows for missing files even past the 10-row / 25% limit, or after the vault root changed |
 | `--date YYYY-MM-DD` | `summary` | single-day summary via **mtime** (default: today) |
 | `--from` / `--to YYYY-MM-DD` | `summary` | date-range summary via **path date** (not mtime) |
 | `--output-dir PATH` | `summary` | where summaries are written (default: `log_dir` from `vault.json`). Relative paths resolve against the vault root |
@@ -110,9 +111,10 @@ Run from this directory:
 python3 -m pytest tests/
 ```
 
-52 tests, ~0.05s, no network. Split across `tests/test_pure_functions.py` (40 — date
+66 tests, ~0.15s, no network. Split across `tests/test_pure_functions.py` (40 — date
 resolution, week-Monday math, path mapping, summary formatting) and `tests/test_scan.py`
-(12 — filesystem walking against a throwaway vault built with `tmp_path`).
+(26 — filesystem walking against a throwaway vault built with `tmp_path`, including
+deleted-file removal and its guards).
 
 Tests never touch the live vault or `vault-index.db`. Filesystem tests set mtimes
 explicitly with `os.utime` rather than depending on wall-clock — see
