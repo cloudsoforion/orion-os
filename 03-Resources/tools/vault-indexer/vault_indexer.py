@@ -180,7 +180,7 @@ def scan_vault(
     config: dict | None = None,
 ) -> dict:
     config = config or vault_config.DEFAULTS
-    stats = {"scanned": 0, "new": 0, "updated": 0, "moved": 0, "unchanged": 0}
+    stats = {"scanned": 0, "new": 0, "updated": 0, "moved": 0, "unchanged": 0, "removed": 0}
 
     cur = conn.execute("SELECT path, inode, mtime, size, content_hash, content_mtime FROM files")
     db_by_path: dict[str, dict] = {}
@@ -193,6 +193,7 @@ def scan_vault(
         db_by_inode[inode] = path
 
     now = datetime.now().timestamp()
+    seen: set[str] = set()
 
     for dirpath, dirnames, filenames in os.walk(vault_root):
         vault_config.prune_dirs(dirnames, config)
@@ -206,6 +207,7 @@ def scan_vault(
 
             if folders and not any(rel_path.startswith(f) for f in folders):
                 continue
+            seen.add(rel_path)
 
             try:
                 st = os.stat(full_path)
@@ -275,8 +277,30 @@ def scan_vault(
                 "content_hash": new_hash, "content_mtime": content_mtime_val,
             }
 
+    stats["removed"] = _remove_deleted(vault_root, conn, db_by_path, seen, folders)
     conn.commit()
     return stats
+
+
+def _remove_deleted(vault_root: Path, conn: sqlite3.Connection, db_by_path: dict,
+                    seen: set[str], folders: list[str] | None) -> int:
+    """Delete rows whose file is gone from disk. Returns how many.
+
+    Without this a deleted note keeps its row forever, and anything keyed on `files`
+    (second-brain drops a path's chunks only once it leaves the table) keeps serving it.
+    A row goes only if the walk covered its path (inside `folders`, when given), didn't
+    see it, and the file really doesn't exist, so rows for files the walk skips on
+    purpose (pruned dirs) stay. A walk that saw no files at all removes nothing: that is
+    a wrong or empty root, not a vault whose every note was deleted.
+    """
+    if not seen:
+        return 0
+    gone = [p for p in db_by_path
+            if p not in seen
+            and (not folders or any(p.startswith(f) for f in folders))
+            and not (vault_root / p).exists()]
+    conn.executemany("DELETE FROM files WHERE path = ?", [(p,) for p in gone])
+    return len(gone)
 
 
 def build_summary_body(rows: list, title: str) -> str:
@@ -449,14 +473,15 @@ def main():
         print(
             f"scanned={stats['scanned']}  new={stats['new']}  "
             f"updated={stats['updated']}  moved={stats['moved']}  "
-            f"unchanged={stats['unchanged']}",
+            f"unchanged={stats['unchanged']}  removed={stats['removed']}",
             file=sys.stderr,
         )
 
     elif args.command == "summary":
         stats = scan_vault(vault_root, conn, folders=args.folders, config=config)
         print(
-            f"indexed: new={stats['new']} updated={stats['updated']} moved={stats['moved']}",
+            f"indexed: new={stats['new']} updated={stats['updated']} moved={stats['moved']} "
+            f"removed={stats['removed']}",
             file=sys.stderr,
         )
 

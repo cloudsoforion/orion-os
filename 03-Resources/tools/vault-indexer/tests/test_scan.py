@@ -130,6 +130,69 @@ class TestScanVault:
         assert any(h["text"] == "Section One" for h in ext["headings"])
 
 
+def _paths(conn) -> set[str]:
+    return {r[0] for r in conn.execute("SELECT path FROM files").fetchall()}
+
+
+def _add_row(conn, path: str, inode: int = 999_999) -> None:
+    """A row the walk can't produce on its own, e.g. from an older scan."""
+    conn.execute("INSERT INTO files (path, inode, mtime, size, extracted, indexed_at) "
+                 "VALUES (?, ?, 0, 0, '{}', 0)", (path, inode))
+    conn.commit()
+
+
+class TestDeletedFiles:
+    """A file deleted from disk loses its row; nothing else does (vault-indexer 0.8.1).
+
+    Before 0.8.1 nothing removed rows, so a deleted note's chunks stayed searchable:
+    second-brain only drops chunks whose path has left `files`.
+    """
+
+    def test_deleted_file_loses_its_row(self, tmp_vault, mem_db):
+        scan_vault(tmp_vault, mem_db)
+        (tmp_vault / "notes" / "file-b.md").unlink()
+        stats = scan_vault(tmp_vault, mem_db)
+        assert stats["removed"] == 1
+        assert _paths(mem_db) == {"notes/file-a.md"}
+
+    def test_nothing_deleted_means_nothing_removed(self, tmp_vault, mem_db):
+        scan_vault(tmp_vault, mem_db)
+        assert scan_vault(tmp_vault, mem_db)["removed"] == 0
+
+    def test_a_move_is_not_a_removal(self, tmp_vault, mem_db):
+        scan_vault(tmp_vault, mem_db)
+        os.rename(tmp_vault / "notes" / "file-b.md", tmp_vault / "notes" / "file-b2.md")
+        stats = scan_vault(tmp_vault, mem_db)
+        assert (stats["moved"], stats["removed"]) == (1, 0)
+        assert _paths(mem_db) == {"notes/file-a.md", "notes/file-b2.md"}
+
+    def test_folder_filter_only_removes_inside_its_folders(self, tmp_vault, mem_db):
+        (tmp_vault / "other").mkdir()
+        (tmp_vault / "other" / "o.md").write_text("# O\n")
+        scan_vault(tmp_vault, mem_db)
+        (tmp_vault / "other" / "o.md").unlink()
+        (tmp_vault / "notes" / "file-b.md").unlink()
+        stats = scan_vault(tmp_vault, mem_db, folders=["notes"])
+        assert stats["removed"] == 1
+        assert _paths(mem_db) == {"notes/file-a.md", "other/o.md"}   # other/ was not walked
+
+    def test_row_for_a_file_that_still_exists_is_kept(self, tmp_vault, mem_db):
+        """`.trash/` is pruned from the walk, so its file is never seen, but it exists."""
+        _add_row(mem_db, ".trash/deleted.md")
+        stats = scan_vault(tmp_vault, mem_db)
+        assert stats["removed"] == 0
+        assert ".trash/deleted.md" in _paths(mem_db)
+
+    def test_a_walk_that_finds_nothing_removes_nothing(self, tmp_path, mem_db):
+        """A wrong or empty root must not empty the index."""
+        _add_row(mem_db, "notes/gone.md")
+        empty = tmp_path / "empty"
+        empty.mkdir()
+        stats = scan_vault(empty, mem_db)
+        assert (stats["scanned"], stats["removed"]) == (0, 0)
+        assert _paths(mem_db) == {"notes/gone.md"}
+
+
 class TestDailySummaryExcludesMovedOnlyFiles:
     """A file that was only *moved* (content unchanged) must not appear as
     activity in the daily summary for the move day — even though the move

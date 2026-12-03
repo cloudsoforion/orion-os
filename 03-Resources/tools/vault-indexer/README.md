@@ -20,6 +20,7 @@ Incremental file tracker for an Obsidian vault. Maintains a SQLite index so dail
 - `os.stat` every `.md` file (fast — just syscalls), compare `(mtime, size)` against the DB
 - Only reads file content when a file actually changed
 - Tracks **inodes** to detect moves/renames without re-reading content
+- Drops the row of a file **deleted from disk**, within the folders it scanned, so nothing downstream keeps serving it *(v0.8.1)*
 - Tracks a **`content_hash`** so a *move* (which bumps mtime but not content) isn't mistaken for an edit — the daily summary uses `content_mtime` (advances only on a real content change), so moved-only files don't pollute it. *(v0.6.0)*
 
 ## Commands
